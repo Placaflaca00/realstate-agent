@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Propiedades en Paraguay</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-row">
+      <a class="brand" href="/" id="agency-name">Inmobiliaria</a>
+      <a class="btn btn-telegram btn-small" id="header-telegram" href="#" target="_blank" rel="noopener">Hablar con el asistente</a>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="intro">
+      <h1>Encontrá tu próxima propiedad en Paraguay</h1>
+      <p>Terrenos, casas, quintas y departamentos. Tocá <strong>Consultar por Telegram</strong> en cualquier propiedad y nuestro asistente te responde al instante.</p>
+    </section>
+
+    <section class="filters" aria-label="Filtros">
+      <div class="segmented" role="tablist" id="operation-filter">
+        <button class="active" data-operation="">Todas</button>
+        <button data-operation="venta">Comprar</button>
+        <button data-operation="alquiler">Alquilar</button>
+        <button data-operation="inversion">Invertir</button>
+      </div>
+      <div class="chips" id="type-filter">
+        <button class="chip active" data-type="">Todo</button>
+        <button class="chip" data-type="terreno">Terrenos</button>
+        <button class="chip" data-type="casa">Casas</button>
+        <button class="chip" data-type="quinta">Quintas</button>
+        <button class="chip" data-type="departamento">Departamentos</button>
+        <button class="chip" data-type="duplex">Dúplex</button>
+      </div>
+    </section>
+
+    <section class="layout">
+      <div>
+        <p class="count" id="count"></p>
+        <div class="grid" id="grid"></div>
+      </div>
+      <aside class="map-panel">
+        <div id="map" class="map"></div>
+        <p class="map-note">Las ubicaciones del mapa son aproximadas y no representan la dirección exacta de cada propiedad.</p>
+      </aside>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">Datos de demostración: las propiedades, precios e imágenes son ficticios.</div>
+  </footer>
+
+  <dialog id="detail" class="detail">
+    <button class="close" id="detail-close" aria-label="Cerrar">×</button>
+    <div id="detail-body"></div>
+  </dialog>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

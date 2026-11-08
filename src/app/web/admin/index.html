@@ -1,0 +1,956 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Panel de la inmobiliaria</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <link rel="stylesheet" href="/admin/admin.css?v=15">
+</head>
+<body>
+  <header class="bar">
+    <div class="wrap bar-row">
+      <strong>Panel de la inmobiliaria</strong>
+      <nav class="tabs">
+        <button class="tab active" data-tab="properties">Propiedades</button>
+        <button class="tab" data-tab="leads">Clientes</button>
+        <button class="tab" data-tab="offers">Captaciones <span class="tab-count" id="offers-count" hidden></span></button>
+        <button class="tab" data-tab="opportunities">Oportunidades</button>
+        <button class="tab" data-tab="results">Resultados</button>
+        <button class="tab" data-tab="quality">Calidad</button>
+        <button class="tab" data-tab="agenda">Agenda</button>
+        <button class="tab" data-tab="advisors">Asesores</button>
+        <button class="tab" data-tab="answers">Respuestas</button>
+        <button class="tab" data-tab="rules">Reglas del bot</button>
+        <button class="tab" data-tab="test">Probar el bot</button>
+      </nav>
+      <label class="key">Clave del panel <input type="password" id="panel-key" autocomplete="off"></label>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <p class="notice" id="notice" hidden></p>
+
+    <section id="tab-properties">
+      <div class="toolbar">
+        <input type="search" id="property-search" placeholder="Buscar por código, título o ciudad">
+        <select id="status-filter">
+          <option value="">Todos los estados</option>
+          <option value="disponible">Disponible</option>
+          <option value="reservada">Reservada</option>
+          <option value="vendida">Vendida</option>
+          <option value="alquilada">Alquilada</option>
+          <option value="borrador">Borrador</option>
+          <option value="retirada">Retirada</option>
+        </select>
+        <button class="btn" id="open-projects">Proyectos</button>
+        <button class="btn primary" id="new-property">+ Nueva propiedad</button>
+      </div>
+      <div id="property-list" class="list"></div>
+    </section>
+
+    <section id="tab-opportunities" hidden>
+      <div class="card rules-card">
+        <div class="rules-head">
+          <div>
+            <h2>Mensajes a clientes que dejaron de escribir</h2>
+            <p class="hint">Solo a clientes que aceptaron que les escribamos, de a una propiedad, y cada mensaje dice
+              cómo dejar de recibirlos. Con Automático apagado, cada mensaje espera acá a que lo envíes.</p>
+          </div>
+          <label class="switch"><input type="checkbox" id="rule-automatic"> Automático</label>
+        </div>
+        <details>
+          <summary>Reglas</summary>
+          <form id="rules-form" class="grid rules-grid">
+            <label>Días sin escribir antes del primer mensaje <input type="number" name="silence_days" min="1" max="365"></label>
+            <label>Días entre un mensaje y otro <input type="number" name="gap_days" min="1" max="365"></label>
+            <label>Días de espera si no respondió <input type="number" name="retry_days" min="1" max="365"></label>
+            <label>Mensajes sin respuesta seguidos antes de dejarlo tranquilo <input type="number" name="max_unanswered" min="1" max="10"></label>
+            <label>Días en que una respuesta cuenta como respuesta <input type="number" name="answer_days" min="1" max="60"></label>
+            <label>Puntaje mínimo de la IA para ofrecer una propiedad parecida <input type="number" name="min_score" min="0" max="100"></label>
+            <label>Automáticos desde la hora <input type="number" name="start_hour" min="0" max="23"></label>
+            <label>hasta la hora <input type="number" name="end_hour" min="1" max="24"></label>
+            <label>Máximo de automáticos por día <input type="number" name="daily_cap" min="0" max="1000"></label>
+            <div class="span2"><button type="submit" class="btn primary">Guardar reglas</button></div>
+          </form>
+        </details>
+      </div>
+      <div class="card suggestions-card">
+        <h3>Sugerencias para tus clientes</h3>
+        <p class="hint">Lo que la IA elegiría para cada cliente según sus gustos. Tocá una propiedad para ver qué es y el
+          mensaje tal como le llegaría; si lo enviás, sale por Telegram y desaparece de acá (queda en «Enviados»).</p>
+        <div class="table-wrap">
+          <table class="leads suggestions">
+            <thead><tr><th>Cliente</th><th>Lo último que vio</th><th>Para sugerirle</th></tr></thead>
+            <tbody id="suggestion-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="toolbar">
+        <select id="opportunity-filter" aria-label="Qué mensajes ver">
+          <option value="waiting">Para enviar</option><option value="sent">Enviados</option>
+        </select>
+      </div>
+      <div id="opportunity-list" class="opportunities"></div>
+    </section>
+
+    <section id="tab-results" hidden>
+      <div class="toolbar">
+        <select id="results-days" aria-label="Período">
+          <option value="7">Últimos 7 días</option><option value="30" selected>Últimos 30 días</option>
+          <option value="90">Últimos 90 días</option>
+        </select>
+      </div>
+      <div id="results-cards" class="cards"></div>
+    </section>
+
+    <section id="tab-quality" hidden>
+      <div class="section-head">
+        <div>
+          <h2>Calidad del bot</h2>
+          <p class="hint">Las conversaciones donde algo pudo salir mal, sin tener que leerlas todas. El código marca cada
+            respuesta en el momento (no encontró, no entendió, no tenía el dato, el cliente se quejó o repitió…) y de
+            noche una IA barata revisa cada una junto con lo que el cliente contestó después. Cuando un problema se
+            arregla, marcalo resuelto: si vuelve a pasar, aparece de nuevo.</p>
+        </div>
+        <label class="field-inline">Período
+          <select id="quality-days">
+            <option value="2">Hoy y ayer</option><option value="7" selected>Últimos 7 días</option>
+            <option value="30">Últimos 30 días</option>
+          </select>
+        </label>
+      </div>
+      <div id="quality-summary"></div>
+      <div id="quality-learned" class="learned-section"></div>
+      <h3>Respuestas para mirar</h3>
+      <div id="quality-list" class="list"></div>
+    </section>
+
+    <section id="tab-offers" hidden>
+      <div class="section-head">
+        <div>
+          <h2>Propiedades que te ofrecen</h2>
+          <p class="hint">Dueños que le dijeron al bot que quieren vender o alquilar su propiedad, y brochures en PDF
+            que te mandan para que vendas un proyecto (el bot revisa que sea un brochure y pide la lista de precios si
+            falta). Si te interesa, el bot le avisa que vas a comunicarte y te pasa su número por Telegram; si no, le
+            agradece de tu parte. También podés decidir con los botones del mensaje de Telegram.</p>
+        </div>
+        <label class="field-inline">Mostrar
+          <select id="offer-filter">
+            <option value="pendiente">Por decidir</option><option value="aceptada">Aceptadas</option>
+            <option value="rechazada">Rechazadas</option><option value="">Todas</option>
+          </select>
+        </label>
+      </div>
+      <div id="offer-list" class="list"></div>
+    </section>
+
+    <section id="tab-leads" hidden>
+      <div class="toolbar">
+        <input type="search" id="lead-search" placeholder="Buscar por nombre o teléfono">
+      </div>
+      <div class="table-wrap">
+        <table class="leads">
+          <thead><tr><th>Cliente</th><th>Teléfono</th><th>Busca</th><th>Etapa</th><th>Visitas</th><th>Compró / alquiló</th><th>Último contacto</th></tr></thead>
+          <tbody id="lead-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Preview sections: they show what the panel could do. Nothing in them is saved or read by the bot yet. -->
+    <section id="tab-agenda" hidden>
+      <p class="preview-note">Vista previa: así se vería esta sección. Todavía no guarda cambios.</p>
+      <div class="section-head">
+        <div>
+          <h2>Agenda de visitas</h2>
+          <p class="hint">El bot solo ofrece horarios que cumplen estas reglas y que están libres en Google Calendar.</p>
+        </div>
+        <label class="field-inline">Asesor
+          <select>
+            <option>Asesor Demo</option>
+            <option>Laura Giménez</option>
+            <option>Diego Ortiz</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="cards">
+        <article class="card">
+          <h3>Horario semanal</h3>
+          <p class="hint">Los días apagados el bot no ofrece visitas con este asesor.</p>
+          <div class="week">
+            <div class="day off">
+              <label class="switch"><input type="checkbox"> Lunes</label>
+              <div class="ranges">No atiende</div>
+            </div>
+            <div class="day">
+              <label class="switch"><input type="checkbox" checked> Martes</label>
+              <div class="ranges">
+                <span class="range"><input class="hhmm" value="09:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="12:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+                <span class="range"><input class="hhmm" value="14:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="18:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+              </div>
+            </div>
+            <div class="day">
+              <label class="switch"><input type="checkbox" checked> Miércoles</label>
+              <div class="ranges">
+                <span class="range"><input class="hhmm" value="09:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="12:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+                <span class="range"><input class="hhmm" value="14:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="18:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+              </div>
+            </div>
+            <div class="day">
+              <label class="switch"><input type="checkbox" checked> Jueves</label>
+              <div class="ranges">
+                <span class="range"><input class="hhmm" value="09:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="12:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+                <span class="range"><input class="hhmm" value="14:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="18:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+              </div>
+            </div>
+            <div class="day">
+              <label class="switch"><input type="checkbox" checked> Viernes</label>
+              <div class="ranges">
+                <span class="range"><input class="hhmm" value="09:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="12:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+                <span class="range"><input class="hhmm" value="14:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="18:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+              </div>
+            </div>
+            <div class="day">
+              <label class="switch"><input type="checkbox" checked> Sábado</label>
+              <div class="ranges">
+                <span class="range"><input class="hhmm" value="09:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="13:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+              </div>
+            </div>
+            <div class="day off">
+              <label class="switch"><input type="checkbox"> Domingo</label>
+              <div class="ranges">No atiende</div>
+            </div>
+          </div>
+          <div class="card-foot"><button type="button" class="btn small" data-demo>+ Agregar un horario</button></div>
+        </article>
+
+        <article class="card">
+          <h3>Reglas de las visitas</h3>
+          <div class="grid">
+            <label>Duración de cada visita
+              <select><option>30 minutos</option><option selected>45 minutos</option><option>1 hora</option><option>1 hora y media</option></select>
+            </label>
+            <label>Margen para trasladarse
+              <select><option>Sin margen</option><option>15 minutos</option><option selected>30 minutos</option><option>1 hora</option></select>
+            </label>
+            <label>Máximo de visitas por día <input type="number" min="1" value="4"></label>
+            <label>Anticipación mínima
+              <select><option>1 hora</option><option selected>3 horas</option><option>Desde el día siguiente</option></select>
+            </label>
+            <label>Ofrecer turnos cada
+              <select><option>30 minutos</option><option selected>1 hora</option></select>
+            </label>
+            <label>Horarios que ofrece el bot
+              <select><option>2</option><option selected>3</option><option>4</option></select>
+            </label>
+          </div>
+          <h3>Así lo ve el cliente</h3>
+          <div class="chat">
+            <div class="msg client">¿Puedo ir a verla el lunes?</div>
+            <div class="msg bot">Los lunes no hay visitas. Para visitar Casa con patio en Luque (DEMO-005) tengo estos horarios libres:<br>
+              1. martes 27/10 a las 09:00<br>2. martes 27/10 a las 10:00<br>3. martes 27/10 a las 11:00<br>
+              ¿Cuál te queda mejor? Respondeme con el número.</div>
+          </div>
+        </article>
+
+        <article class="card">
+          <h3>Días libres y vacaciones</h3>
+          <p class="hint">Esos días el bot no ofrece visitas con este asesor.</p>
+          <div class="rows">
+            <div class="row"><span><strong>Viernes 30/10</strong> · Trámite personal</span>
+              <button type="button" class="btn small ghost danger" data-demo>Quitar</button></div>
+            <div class="row"><span><strong>Del 21/12 al 05/01</strong> · Vacaciones</span>
+              <button type="button" class="btn small ghost danger" data-demo>Quitar</button></div>
+          </div>
+          <div class="grid three">
+            <label>Desde <input type="date"></label>
+            <label>Hasta <input type="date"></label>
+            <label>Motivo <input placeholder="Opcional"></label>
+          </div>
+          <div class="card-foot"><button type="button" class="btn" data-demo>Agregar día libre</button></div>
+          <div class="alert">
+            <strong>El viernes 30/10 ya tenía 2 visitas agendadas</strong>
+            <ul>
+              <li>10:00 · DEMO-005 · Ana</li>
+              <li>15:00 · DEMO-001 · Jorge</li>
+            </ul>
+            <div class="actions">
+              <button type="button" class="btn small primary" data-demo>Que el bot les ofrezca otro horario</button>
+              <button type="button" class="btn small" data-demo>Les aviso yo</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <h3>Feriados</h3>
+          <p class="hint">Ya cargados para Paraguay. Marcá los que la inmobiliaria trabaja.</p>
+          <div class="rows">
+            <div class="row"><span><strong>Mar 08/12</strong> · Virgen de Caacupé</span><label class="switch"><input type="checkbox"> Trabajamos</label></div>
+            <div class="row"><span><strong>Vie 25/12</strong> · Navidad</span><label class="switch"><input type="checkbox"> Trabajamos</label></div>
+            <div class="row"><span><strong>Vie 01/01</strong> · Año Nuevo</span><label class="switch"><input type="checkbox"> Trabajamos</label></div>
+            <div class="row"><span><strong>Lun 01/03</strong> · Día de los Héroes</span><label class="switch"><input type="checkbox"> Trabajamos</label></div>
+            <div class="row"><span><strong>Jue 25/03</strong> · Jueves Santo</span><label class="switch"><input type="checkbox"> Trabajamos</label></div>
+            <div class="row"><span><strong>Vie 26/03</strong> · Viernes Santo</span><label class="switch"><input type="checkbox"> Trabajamos</label></div>
+          </div>
+          <h3>Google Calendar</h3>
+          <p><span class="pill ok">Conectado</span> Calendario de Asesor Demo</p>
+          <p class="hint">Los eventos con hora ya bloquean la agenda. Un evento de todo el día solo la bloquea si está marcado
+            como «Ocupado», y Google lo crea como «Disponible»: para los días libres, usá esta sección.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="tab-advisors" hidden>
+      <p class="preview-note">Vista previa: así se vería esta sección. Todavía no guarda cambios.</p>
+      <div class="section-head">
+        <div>
+          <h2>Asesores</h2>
+          <p class="hint">Quién recibe cada cliente y qué pasa si nadie responde.</p>
+        </div>
+        <button type="button" class="btn primary" data-demo>+ Agregar asesor</button>
+      </div>
+
+      <div class="advisors">
+        <article class="card">
+          <div class="advisor-head">
+            <span class="avatar">AD</span>
+            <div><strong>Asesor Demo</strong><div class="hint">Ventas</div></div>
+            <span class="pill ok">Activo</span>
+          </div>
+          <dl class="facts">
+            <div><dt>Zonas</dt><dd>Asunción, Luque, San Lorenzo, Lambaré</dd></div>
+            <div><dt>Clientes activos</dt><dd>12 de 50</dd></div>
+            <div><dt>Conectado</dt><dd>Telegram · Google Calendar</dd></div>
+          </dl>
+          <div class="card-foot spread">
+            <label class="switch"><input type="checkbox" checked> Recibe clientes nuevos</label>
+            <button type="button" class="btn small" data-demo>Editar</button>
+          </div>
+        </article>
+        <article class="card">
+          <div class="advisor-head">
+            <span class="avatar">LG</span>
+            <div><strong>Laura Giménez</strong><div class="hint">Encargada · Ventas y alquileres</div></div>
+            <span class="pill ok">Activa</span>
+          </div>
+          <dl class="facts">
+            <div><dt>Zonas</dt><dd>Ciudad del Este, Hernandarias, Presidente Franco</dd></div>
+            <div><dt>Clientes activos</dt><dd>8 de 40</dd></div>
+            <div><dt>Conectado</dt><dd>Telegram · Google Calendar</dd></div>
+          </dl>
+          <div class="card-foot spread">
+            <label class="switch"><input type="checkbox" checked> Recibe clientes nuevos</label>
+            <button type="button" class="btn small" data-demo>Editar</button>
+          </div>
+        </article>
+        <article class="card">
+          <div class="advisor-head">
+            <span class="avatar">DO</span>
+            <div><strong>Diego Ortiz</strong><div class="hint">Alquileres</div></div>
+            <span class="pill warn">Vacaciones hasta el 05/01</span>
+          </div>
+          <dl class="facts">
+            <div><dt>Zonas</dt><dd>Areguá, San Bernardino, Ypacaraí, Caacupé</dd></div>
+            <div><dt>Clientes activos</dt><dd>5 de 30</dd></div>
+            <div><dt>Conectado</dt><dd>Telegram</dd></div>
+          </dl>
+          <div class="card-foot spread">
+            <label class="switch"><input type="checkbox"> Recibe clientes nuevos</label>
+            <button type="button" class="btn small" data-demo>Editar</button>
+          </div>
+        </article>
+      </div>
+
+      <div class="cards spaced">
+        <article class="card">
+          <h3>Reparto de clientes</h3>
+          <div class="options">
+            <label class="check"><input type="radio" name="demo_split" checked> Por zona de la propiedad</label>
+            <label class="check"><input type="radio" name="demo_split"> Por operación (ventas o alquileres)</label>
+            <label class="check"><input type="radio" name="demo_split"> Por turnos, uno cada uno</label>
+          </div>
+          <label class="check"><input type="checkbox" checked> Si la propiedad tiene un asesor asignado, el cliente va a ese asesor</label>
+        </article>
+        <article class="card">
+          <h3>Si nadie responde</h3>
+          <div class="grid">
+            <label>Si nadie toma el pedido en
+              <select><option>10 minutos</option><option selected>15 minutos</option><option>30 minutos</option><option>1 hora</option></select>
+            </label>
+            <label>Avisar a
+              <select><option>Laura Giménez (encargada)</option><option>Todos los asesores</option></select>
+            </label>
+          </div>
+          <label class="check spaced-top"><input type="checkbox" checked> Fuera del horario de la oficina, el bot le dice al cliente cuándo le van a escribir</label>
+        </article>
+        <article class="card wide">
+          <h3>Siempre pasan a una persona</h3>
+          <p class="hint">Si el cliente pregunta por estos temas, el bot no responde: le pasa la conversación a un asesor.</p>
+          <div class="toggles">
+            <label class="switch"><input type="checkbox" checked> Ofertas y negociación del precio</label>
+            <label class="switch"><input type="checkbox" checked> Documentos y títulos</label>
+            <label class="switch"><input type="checkbox" checked> Reclamos</label>
+            <label class="switch"><input type="checkbox" checked> Dueños que quieren vender o alquilar</label>
+            <label class="switch"><input type="checkbox" checked> Tasaciones</label>
+            <label class="switch"><input type="checkbox"> Financiación</label>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="tab-answers" hidden>
+      <p class="preview-note">Vista previa: así se vería esta sección. Todavía no guarda cambios.</p>
+      <div class="section-head">
+        <div>
+          <h2>Respuestas de la inmobiliaria</h2>
+          <p class="hint">El bot manda estos textos tal cual. Si un tema queda vacío, le pasa la consulta a un asesor.
+            Los cambios valen al instante, sin reiniciar el bot.</p>
+        </div>
+        <button type="button" class="btn primary" data-demo>Guardar cambios</button>
+      </div>
+
+      <div class="cards">
+        <article class="card">
+          <h3>Datos de la inmobiliaria</h3>
+          <div class="grid">
+            <label class="span2">Nombre <input value="Inmobiliaria Demo"></label>
+            <label class="span2">Dirección de la oficina <input placeholder="Ej.: Av. España 1234, Asunción"></label>
+            <label>Teléfono <input placeholder="Ej.: 021 000 000"></label>
+            <label>WhatsApp <input placeholder="Ej.: 0981 000 000"></label>
+            <label>Correo <input type="email" placeholder="contacto@inmobiliaria.com.py"></label>
+            <label>Sitio web <input value="http://localhost:8000"></label>
+          </div>
+        </article>
+
+        <article class="card">
+          <h3>Horario de la oficina</h3>
+          <p class="hint">Con esto el bot sabe si hay alguien para atender.</p>
+          <div class="week">
+            <div class="day"><span>Lunes a viernes</span>
+              <div class="ranges"><span class="range"><input class="hhmm" value="08:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="18:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span></div></div>
+            <div class="day"><span>Sábado</span>
+              <div class="ranges"><span class="range"><input class="hhmm" value="08:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="12:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span></div></div>
+            <div class="day off"><span>Domingo</span><div class="ranges">Cerrado</div></div>
+          </div>
+          <h3>Tipo de cambio</h3>
+          <div class="with-unit"><span>1 USD =</span><input type="number" min="0" placeholder="7300"><span>guaraníes</span></div>
+          <p class="hint">Para comparar un presupuesto en guaraníes con propiedades en dólares, y al revés. Si queda vacío,
+            el bot le pide al cliente el presupuesto en la moneda de la propiedad.</p>
+        </article>
+
+        <article class="card wide">
+          <h3>Preguntas frecuentes</h3>
+          <p class="hint">5 de 12 temas tienen respuesta. Los vacíos los responde un asesor.</p>
+          <div class="faq">
+            <details open>
+              <summary><span>Requisitos para alquilar</span><span class="pill ok">Respondida</span></summary>
+              <textarea rows="3">Para alquilar pedimos cédula, comprobante de ingresos de los últimos 3 meses y una garantía (propietaria o seguro de caución). Al firmar se paga un mes de depósito y el primer mes de alquiler.</textarea>
+              <p class="hint">Así le llega al cliente:</p>
+              <div class="chat">
+                <div class="msg client">¿Qué piden para alquilar?</div>
+                <div class="msg bot">Para alquilar pedimos cédula, comprobante de ingresos de los últimos 3 meses y una garantía
+                  (propietaria o seguro de caución). Al firmar se paga un mes de depósito y el primer mes de alquiler.</div>
+              </div>
+            </details>
+            <details>
+              <summary><span>Formas de pago</span><span class="pill ok">Respondida</span></summary>
+              <textarea rows="3">Aceptamos transferencia bancaria o cheque. La seña se paga al firmar la reserva y el saldo en la escritura.</textarea>
+            </details>
+            <details>
+              <summary><span>Comisión</span><span class="pill">Va a un asesor</span></summary>
+              <textarea rows="3" placeholder="Ej.: En ventas, la comisión es del …% y la paga …"></textarea>
+            </details>
+            <details>
+              <summary><span>Cómo es el proceso de compra</span><span class="pill">Va a un asesor</span></summary>
+              <textarea rows="3" placeholder="Ej.: Primero se firma la reserva con una seña, después …"></textarea>
+            </details>
+            <details>
+              <summary><span>Documentos</span><span class="pill">Va a un asesor</span></summary>
+              <textarea rows="3" placeholder="Ej.: Para comprar necesitás …"></textarea>
+            </details>
+            <details>
+              <summary><span>Reserva</span><span class="pill">Va a un asesor</span></summary>
+              <textarea rows="3" placeholder="Ej.: Para reservar se firma un boleto y se paga una seña de …"></textarea>
+            </details>
+            <details>
+              <summary><span>Gastos</span><span class="pill">Va a un asesor</span></summary>
+              <textarea rows="3" placeholder="Ej.: Además del precio, el comprador paga …"></textarea>
+            </details>
+            <details>
+              <summary><span>Financiación</span><span class="pill">Va a un asesor</span></summary>
+              <textarea rows="3" placeholder="Ej.: Trabajamos con …"></textarea>
+            </details>
+            <details>
+              <summary><span>Permuta</span><span class="pill">Va a un asesor</span></summary>
+              <textarea rows="3" placeholder="Ej.: Algunos dueños aceptan permuta; …"></textarea>
+            </details>
+            <details>
+              <summary><span>Horario de atención</span><span class="pill info">Automática</span></summary>
+              <p class="hint">Se arma solo con el horario de la oficina.</p>
+            </details>
+            <details>
+              <summary><span>Dónde estamos</span><span class="pill info">Automática</span></summary>
+              <p class="hint">Se arma sola con la dirección de la oficina.</p>
+            </details>
+            <details>
+              <summary><span>Cómo contactarnos</span><span class="pill info">Automática</span></summary>
+              <p class="hint">Se arma sola con el teléfono, el WhatsApp y el correo.</p>
+            </details>
+          </div>
+        </article>
+
+        <article class="card wide">
+          <h3>Mensajes del bot</h3>
+          <p class="hint">Lo que va entre llaves lo completa el sistema. Si no sabemos el nombre del cliente, queda «¡Hola!».</p>
+          <div class="grid">
+            <label class="span2">Bienvenida
+              <textarea rows="3">¡Hola, {nombre}! Soy el asistente de {inmobiliaria}. Podés ver todas nuestras propiedades en {sitio web} o contarme qué buscás (comprar o alquilar, zona y presupuesto) y te muestro opciones.</textarea>
+            </label>
+            <label>Despedida <textarea rows="2">¡De nada, {nombre}! Cualquier cosa, escribime por acá.</textarea></label>
+            <label>Fuera de horario <textarea rows="2">Ahora estamos cerrados: un asesor te escribe {cuándo abrimos}.</textarea></label>
+          </div>
+          <div class="chips">
+            <span class="chip">{nombre}</span><span class="chip">{inmobiliaria}</span>
+            <span class="chip">{sitio web}</span><span class="chip">{cuándo abrimos}</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="tab-rules" hidden>
+      <p class="preview-note">Vista previa: así se vería esta sección. Todavía no guarda cambios.</p>
+      <div class="section-head">
+        <div>
+          <h2>Reglas del bot</h2>
+          <p class="hint">Qué pide el bot y cuándo pasa la conversación a una persona. La IA no decide nada de esto: lo aplica
+            el sistema.</p>
+        </div>
+        <button type="button" class="btn primary" data-demo>Guardar cambios</button>
+      </div>
+
+      <div class="cards">
+        <article class="card">
+          <h3>Antes de agendar una visita</h3>
+          <div class="toggles column">
+            <label class="switch"><input type="checkbox" checked> Pedir el teléfono del cliente</label>
+            <label class="switch"><input type="checkbox" checked> En alquileres, mandar primero los requisitos</label>
+            <label class="switch"><input type="checkbox" checked> En barrios cerrados, pedir nombre completo y cédula</label>
+          </div>
+          <div class="grid">
+            <label>Máximo de visitas pendientes por cliente <input type="number" min="1" value="3"></label>
+          </div>
+          <p class="hint">Qué propiedades están en un barrio cerrado se marca en cada propiedad.</p>
+        </article>
+
+        <article class="card">
+          <h3>Cuándo ofrecer un asesor</h3>
+          <div class="grid">
+            <label>Después de búsquedas sin resultado <input type="number" min="1" value="2"></label>
+          </div>
+          <div class="toggles column spaced-top">
+            <label class="switch"><input type="checkbox" checked> Cuando pregunta algo que no está en la ficha</label>
+            <label class="switch"><input type="checkbox" checked> Siempre que el cliente lo pida</label>
+          </div>
+        </article>
+
+        <article class="card">
+          <h3>Conversación</h3>
+          <div class="grid">
+            <label>Empezar de cero si vuelve después de
+              <select><option>3 horas</option><option selected>6 horas</option><option>12 horas</option><option>1 día</option></select>
+            </label>
+            <label>Mensajes por cliente por día <input type="number" min="1" value="60"></label>
+            <label>Fotos por cliente por día <input type="number" min="0" value="10"></label>
+            <label>Audios por cliente por día <input type="number" min="0" value="20"></label>
+          </div>
+          <p class="hint">Aunque empiece de cero, lo que buscaba el cliente queda guardado.</p>
+        </article>
+
+        <article class="card">
+          <h3>Lo que el bot nunca hace</h3>
+          <p class="hint">Fijo en el sistema: no se puede cambiar desde el panel.</p>
+          <div class="rows">
+            <div class="row"><span>Inventar datos: si no está en la ficha, ofrece un asesor</span><span class="pill">Fijo</span></div>
+            <div class="row"><span>Negociar el precio o aceptar ofertas</span><span class="pill">Fijo</span></div>
+            <div class="row"><span>Dar la dirección exacta si la propiedad no lo permite</span><span class="pill">Fijo</span></div>
+            <div class="row"><span>Confirmar una visita sin el asesor</span><span class="pill">Fijo</span></div>
+            <div class="row"><span>Ofrecer propiedades vendidas, reservadas o retiradas</span><span class="pill">Fijo</span></div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="tab-test" hidden>
+      <p class="preview-note">Vista previa: así se vería esta sección. Todavía no contesta de verdad.</p>
+      <div class="section-head">
+        <div>
+          <h2>Probar el bot</h2>
+          <p class="hint">Escribí como si fueras un cliente y mirá qué contesta el bot y qué regla aplicó. No le llega a nadie.</p>
+        </div>
+        <button type="button" class="btn" data-demo>Empezar de nuevo</button>
+      </div>
+
+      <div class="test-layout">
+        <article class="card">
+          <div class="chat tall">
+            <div class="msg client">Hola, busco casa en venta en Luque hasta 150 mil</div>
+            <div class="msg bot">¡Hola! Encontré 1 opción (casas en venta en Luque hasta USD 150.000):<br>
+              1. DEMO-005 – Casa con patio en Luque, USD 120.000, 2 dorm., Luque, a unos 10 minutos del aeropuerto<br>
+              ¿Querés ver fotos o más datos de alguna, o coordinamos una visita?</div>
+            <div class="rule">Búsqueda en la base: 1 de 14 propiedades</div>
+            <div class="msg client">¿Puedo ir a verla el lunes?</div>
+            <div class="msg bot">Los lunes no hay visitas. Para visitar Casa con patio en Luque (DEMO-005) tengo estos horarios libres:<br>
+              1. martes 27/10 a las 09:00<br>2. martes 27/10 a las 10:00<br>3. martes 27/10 a las 11:00<br>
+              ¿Cuál te queda mejor? Respondeme con el número.</div>
+            <div class="rule">Agenda de Asesor Demo: los lunes no atiende</div>
+            <div class="msg client">¿Cuánto cobran de comisión?</div>
+            <div class="msg bot">Sobre la comisión: te lo confirma un asesor. Ya le pasé tu consulta y te va a escribir por acá.
+              Mientras tanto, si querés, seguimos viendo opciones.</div>
+            <div class="rule">Respuestas: «Comisión» está vacía, pasa a un asesor</div>
+          </div>
+          <div class="composer">
+            <input placeholder="Escribí como si fueras un cliente…">
+            <button type="button" class="btn primary" data-demo>Enviar</button>
+          </div>
+        </article>
+
+        <aside class="card">
+          <h3>Qué hizo el bot con el último mensaje</h3>
+          <dl class="facts">
+            <div><dt>Entendió</dt><dd>Una pregunta sobre la inmobiliaria: la comisión</dd></div>
+            <div><dt>Decidió</dt><dd>Pasarle la consulta a un asesor</dd></div>
+            <div><dt>Por qué</dt><dd>El tema «Comisión» no tiene respuesta cargada</dd></div>
+            <div><dt>Avisó a</dt><dd>Asesor Demo (zona: Luque)</dd></div>
+            <div><dt>La IA</dt><dd>Solo leyó el mensaje. El texto de la respuesta lo armó el sistema.</dd></div>
+          </dl>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="demo-toast" role="status" hidden></div>
+
+  <dialog id="editor">
+    <form id="property-form" method="dialog">
+      <header class="dialog-head">
+        <h2 id="editor-title">Nueva propiedad</h2>
+        <button type="button" class="btn ghost" id="close-editor">Cerrar</button>
+      </header>
+      <div class="grid">
+        <label class="span2">Título <input name="title" required minlength="3" maxlength="200"></label>
+        <label>Operación
+          <select name="operation">
+            <option value="venta">Venta</option><option value="alquiler">Alquiler</option>
+            <option value="alquiler_temporal">Alquiler temporal</option>
+          </select>
+        </label>
+        <label>Tipo
+          <select name="property_type">
+            <option value="casa">Casa</option><option value="departamento">Departamento</option>
+            <option value="duplex">Dúplex</option><option value="terreno">Terreno</option>
+            <option value="quinta">Quinta</option><option value="local">Local</option>
+            <option value="oficina">Oficina</option><option value="deposito">Depósito</option>
+            <option value="estancia">Estancia</option>
+          </select>
+        </label>
+        <label>Etapa
+          <select name="stage">
+            <option value="terminada">Terminada (se puede habitar)</option>
+            <option value="en_pozo">En pozo / preventa (para invertir)</option>
+          </select>
+        </label>
+        <label id="delivery-wrap">Entrega (mes) <input name="delivery_month" type="month"></label>
+        <p class="hint span2" id="stage-hint" hidden>En pozo: solo se vende, y el bot la ofrece a quien quiere invertir
+          (también si pregunta por «preventa», «en pozo» o «na planta»).</p>
+        <label>Proyecto
+          <select name="project_id"><option value="">Ninguno: propiedad suelta</option></select>
+        </label>
+        <label>Tipología <input name="typology" maxlength="80" placeholder="Ej.: 2 dormitorios"></label>
+        <p class="hint span2" id="units-price-hint" hidden>El precio y los m² salen de las unidades: el precio es «desde»
+          la unidad disponible más barata, y los m² los de la más grande. Se cambian en la tabla de unidades.</p>
+        <label>Precio <input name="price" type="number" min="0" step="1" required></label>
+        <label>Moneda <select name="currency"><option>USD</option><option>PYG</option></select></label>
+        <label>Dormitorios <input name="bedrooms" type="number" min="0"></label>
+        <label>Baños <input name="bathrooms" type="number" min="0"></label>
+        <label>m² construidos <input name="built_area_m2" type="number" min="0" step="any"></label>
+        <label>m² de terreno <input name="land_area_m2" type="number" min="0" step="any"></label>
+        <label>Ciudad <input name="city" required minlength="2"></label>
+        <label>Barrio <input name="neighborhood"></label>
+        <label class="span2">Comodidades (separadas por coma)
+          <input name="amenities" placeholder="piscina, quincho, cochera">
+        </label>
+        <label class="span2">Descripción <textarea name="description" rows="4"></textarea></label>
+      </div>
+
+      <section id="unit-section" hidden>
+        <h3>Unidades</h3>
+        <p class="hint">Cada departamento u oficina de esta tipología con su precio de lista. Cambiá el estado acá
+          cuando se reserva o se vende: el bot y la web lo ven en el próximo mensaje. Un precio cambiado queda en el
+          historial de esa unidad; vender la más barata no cuenta como «bajó el precio».</p>
+        <div class="unit-tools">
+          <select id="unit-filter" aria-label="Qué unidades mostrar">
+            <option value="">Todas</option><option value="disponible">Disponibles</option>
+            <option value="reservada">Reservadas</option><option value="vendida">Vendidas</option>
+          </select>
+          <span class="hint" id="unit-counts"></span>
+          <button type="button" class="btn small" id="add-unit">+ Agregar unidad</button>
+        </div>
+        <div class="unit-wrap">
+          <table class="leads units">
+            <thead><tr><th>Unidad</th><th>Piso</th><th>m²</th><th>Ubicación</th><th>Precio</th><th>Estado</th><th></th></tr></thead>
+            <tbody id="unit-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <h3>Ubicación</h3>
+      <p class="hint">Buscá la dirección o tocá el mapa para poner el punto exacto. Los clientes nunca lo ven:
+        solo un círculo aproximado y la referencia que escribas abajo.</p>
+      <div class="geo">
+        <input type="search" id="geocode-q" placeholder="Dirección o lugar (ej: Av. España 1234, Asunción)">
+        <button type="button" class="btn" id="geocode-btn">Buscar</button>
+        <button type="button" class="btn ghost" id="clear-pin">Quitar punto</button>
+      </div>
+      <div id="editor-map"></div>
+      <p class="hint" id="pin-label">Sin punto en el mapa.</p>
+      <div class="grid">
+        <label class="span2">Referencia para clientes
+          <input name="location_reference" maxlength="300" placeholder="A pocas cuadras del Shopping del Sol">
+        </label>
+        <label class="span2">Dirección (privada) <input name="address" maxlength="300"></label>
+        <label class="check span2"><input type="checkbox" name="show_exact_address"> Mostrar la dirección exacta a los clientes</label>
+      </div>
+
+      <!-- Preview: these fields have no name, so they are not sent when the listing is saved. -->
+      <h3>Visitas a esta propiedad <span class="pill info">Vista previa</span></h3>
+      <p class="hint">Reglas que el bot respeta al ofrecer horarios para esta propiedad. Todavía no se guardan.</p>
+      <div class="grid">
+        <label>Situación
+          <select>
+            <option>Desocupada</option><option>Con inquilino</option><option>Vive el dueño</option>
+            <option>Llaves en portería</option>
+          </select>
+        </label>
+        <label>Avisar al que vive ahí
+          <select><option>No hace falta</option><option>24 horas antes</option><option>48 horas antes</option></select>
+        </label>
+        <div class="span2 own-hours">
+          <label class="check"><input type="radio" name="demo_visit_hours" value="agent" checked> En cualquier horario de la agenda del asesor</label>
+          <label class="check"><input type="radio" name="demo_visit_hours" value="own"> Solo en estos horarios:</label>
+          <div class="ranges">
+            <span class="range">Sábado <input class="hhmm" value="09:00" inputmode="numeric" maxlength="5" aria-label="Hora"> a <input class="hhmm" value="12:00" inputmode="numeric" maxlength="5" aria-label="Hora"></span>
+            <button type="button" class="btn small ghost" data-demo>+ horario</button>
+          </div>
+        </div>
+        <label class="span2">Punto de encuentro e instrucciones (se le mandan al cliente al confirmar la visita)
+          <textarea rows="2" placeholder="Ej.: En la guardia del Paraná Country Club. Decí que venís de parte de la inmobiliaria."></textarea>
+        </label>
+        <label class="check span2"><input type="checkbox"> Pedir nombre completo y cédula antes de agendar (barrio cerrado: lo pide la guardia)</label>
+        <label class="check span2"><input type="checkbox"> Precio a consultar: el bot no lo muestra y pasa el cliente a un asesor</label>
+        <label class="check span2"><input type="checkbox"> Solo agenda el asesor: el bot anota qué día prefiere el cliente, sin reservar</label>
+      </div>
+
+      <section id="photo-section" hidden>
+        <h3>Fotos</h3>
+        <p class="hint">La primera es la portada. El bot reconoce estas fotos si un cliente las manda.</p>
+        <div id="photo-grid" class="photos"></div>
+        <label class="btn upload">Subir fotos <input type="file" id="photo-input" accept="image/*" multiple hidden></label>
+        <span class="hint" id="upload-status"></span>
+      </section>
+
+      <section id="listing-matches" hidden>
+        <h3>Le puede gustar a…</h3>
+        <p class="hint">Clientes cuyos gustos van con esta propiedad. La IA evalúa los mejores nota por nota; se
+          actualiza solo cuando cambia la propiedad o lo que sabemos del cliente.</p>
+        <div id="listing-match-rows"></div>
+      </section>
+
+      <footer class="dialog-foot">
+        <label class="check" id="publish-wrap"><input type="checkbox" name="publish" checked> Publicar ya (si no, queda como borrador)</label>
+        <button type="submit" class="btn primary" id="save-btn">Guardar</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="profile-dialog">
+    <div class="dialog-body">
+      <header class="dialog-head">
+        <h2 id="profile-title">Cliente</h2>
+        <button type="button" class="btn ghost" id="close-profile">Cerrar</button>
+      </header>
+      <p class="hint" id="profile-meta"></p>
+      <h3>Lo que busca y le gusta</h3>
+      <p class="hint">La IA toma estas notas unos minutos después de cada conversación. Cada una muestra las palabras del
+        cliente que la prueban. Tus notas pesan más que las de la IA, y la IA nunca las cambia.</p>
+      <div id="profile-notes"></div>
+      <form id="note-form" class="note-form">
+        <select name="category" aria-label="Tipo de nota">
+          <option value="imprescindible">Imprescindible</option><option value="importante">Importante</option>
+          <option value="le_gusta" selected>Le gusta</option><option value="no_le_gusta">No le gusta</option>
+          <option value="excluyente">Descarta</option><option value="contexto">Contexto</option>
+        </select>
+        <input name="text" required minlength="2" maxlength="300" placeholder="Agregar una nota, ej.: necesita cochera para dos autos">
+        <button type="submit" class="btn primary" id="note-submit">Agregar</button>
+      </form>
+      <h3>Mensajes por nuestra cuenta</h3>
+      <div class="outreach-row">
+        <label>Enviar sus mensajes
+          <select id="lead-outreach-mode">
+            <option value="agencia">Como diga la inmobiliaria</option>
+            <option value="automatico">Siempre automático</option>
+            <option value="manual">Nunca automático (los envía un asesor)</option>
+          </select>
+        </label>
+        <span id="lead-cold" class="hint" hidden>No respondió varias veces: no le escribimos más.
+          <button type="button" class="btn small" id="lead-warm">Volver a escribirle</button></span>
+      </div>
+      <div id="lead-opportunities"></div>
+      <h3>Para este cliente</h3>
+      <p class="hint">Propiedades que van con sus gustos y que todavía no vio. La IA evalúa las mejores nota por
+        nota: ✓ cumple, ✗ no cumple, ? los datos no lo dicen.</p>
+      <div id="profile-matches"></div>
+      <h3>Lo que hizo con cada propiedad</h3>
+      <div id="profile-signals"></div>
+      <details class="profile-history"><summary>Notas que cambiaron</summary><div id="profile-history"></div></details>
+    </div>
+  </dialog>
+
+  <dialog id="chat-dialog">
+    <div class="dialog-body">
+      <header class="dialog-head">
+        <h2 id="chat-title">Conversación</h2>
+        <button type="button" class="btn ghost" id="close-chat">Cerrar</button>
+      </header>
+      <div id="chat-turns" class="chat-turns"></div>
+    </div>
+  </dialog>
+
+  <dialog id="suggest-dialog" class="narrow">
+    <form id="suggest-form" method="dialog">
+      <header class="dialog-head">
+        <h2 id="suggest-title">Sugerencia</h2>
+        <button type="button" class="btn ghost" id="suggest-cancel">Cancelar</button>
+      </header>
+      <div class="suggest-listing">
+        <img id="suggest-photo" alt="" hidden>
+        <div>
+          <strong id="suggest-name"></strong>
+          <p class="hint" id="suggest-facts"></p>
+          <p class="hint" id="suggest-about"></p>
+        </div>
+      </div>
+      <p class="why" id="suggest-why"></p>
+      <label class="message-label">Mensaje que le llega por Telegram (podés cambiarlo)
+        <textarea name="text" rows="8" required minlength="10"></textarea>
+      </label>
+      <footer class="dialog-foot">
+        <span class="hint">Sale en menos de un minuto.</span>
+        <button type="submit" class="btn primary go" id="suggest-send">Enviar</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="unit-dialog" class="narrow">
+    <form id="unit-form" method="dialog">
+      <header class="dialog-head">
+        <h2 id="unit-title">Nueva unidad</h2>
+        <button type="button" class="btn ghost" id="unit-cancel">Cancelar</button>
+      </header>
+      <div class="grid">
+        <label>Unidad <input name="code" required maxlength="20" placeholder="Ej.: 7H o 1203"></label>
+        <label>Piso <input name="floor" type="number" min="-5" max="200"></label>
+        <label>m² propios <input name="area_m2" type="number" min="0" step="any"></label>
+        <label>m² de terraza <input name="terrace_m2" type="number" min="0" step="any"></label>
+        <label>m² totales <input name="total_m2" type="number" min="0" step="any"></label>
+        <label>Ubicación en el piso <input name="orientation" maxlength="120" placeholder="Ej.: Frente Los Lapachos"></label>
+        <label>Precio <input name="price" type="number" min="0" step="1"></label>
+        <label>Moneda <select name="currency"><option>USD</option><option>PYG</option></select></label>
+        <label>Estado
+          <select name="status">
+            <option value="disponible">Disponible</option><option value="reservada">Reservada</option>
+            <option value="vendida">Vendida</option>
+          </select>
+        </label>
+        <label class="span2">Forma de pago de esta unidad (una línea por pago: «cantidad concepto: monto»)
+          <textarea name="payment" rows="4" placeholder="Ej.:&#10;entrega: 7956&#10;3 refuerzos: 2652&#10;46 cuotas: 692"></textarea>
+        </label>
+        <label class="span2">Otros datos (una línea por dato: «nombre: valor»)
+          <textarea name="details" rows="2" placeholder="Ej.: cochera m²: 25"></textarea>
+        </label>
+      </div>
+      <footer class="dialog-foot">
+        <button type="button" class="btn danger" id="unit-remove">Borrar unidad (cargada por error)</button>
+        <button type="submit" class="btn primary">Guardar unidad</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="project-dialog">
+    <div class="dialog-body" id="project-browse">
+      <header class="dialog-head">
+        <h2>Proyectos</h2>
+        <div class="actions">
+          <button type="button" class="btn primary" id="new-project">+ Nuevo proyecto</button>
+          <button type="button" class="btn ghost" id="close-projects">Cerrar</button>
+        </div>
+      </header>
+      <p class="hint">Edificios que se venden por unidades. Cada tipología (monoambiente, 2 dormitorios, oficina…) es una
+        propiedad con su tabla de unidades; lo que comparten (plan de pago, cocheras, obra) se escribe una vez acá.</p>
+      <div id="project-list" class="list"></div>
+    </div>
+    <form id="project-form" method="dialog" hidden>
+      <header class="dialog-head">
+        <h2 id="project-title">Nuevo proyecto</h2>
+        <button type="button" class="btn ghost" id="project-back">Volver</button>
+      </header>
+      <div class="grid">
+        <label>Nombre <input name="name" required minlength="2" maxlength="160"></label>
+        <label>Desarrolladora <input name="developer" maxlength="160"></label>
+        <label class="span2">Descripción del proyecto (la ven los clientes)
+          <textarea name="description" rows="4"></textarea>
+        </label>
+        <label class="span2">Plan de pago (una línea por paso; el bot lo usa cuando preguntan por financiación)
+          <textarea name="payment_plan" rows="4" placeholder="Ej.:&#10;15% de entrega&#10;Saldo en 36 cuotas"></textarea>
+        </label>
+        <label class="span2">Condiciones (una por línea)
+          <textarea name="conditions" rows="3" placeholder="Ej.: Precios sujetos a disponibilidad"></textarea>
+        </label>
+        <label class="span2">Se vende aparte (una por línea)
+          <textarea name="extras" rows="2" placeholder="Ej.: Cocheras: se venden por separado"></textarea>
+        </label>
+        <label>Lista de precios <input name="price_list" maxlength="200" placeholder="Ej.: Early Investor octubre 2026"></label>
+        <label>Vigente hasta <input name="price_valid_until" type="date"></label>
+        <label class="span2">Obra <input name="construction" maxlength="300" placeholder="Ej.: 36 meses de obra; inicio a confirmar"></label>
+        <label class="span2">Notas para asesores (el bot y los clientes nunca las ven)
+          <textarea name="agent_notes" rows="3"></textarea>
+        </label>
+      </div>
+      <section id="project-typologies" hidden>
+        <h3>Tipologías</h3>
+        <div id="project-typology-rows" class="rows"></div>
+        <button type="button" class="btn small spaced-top" id="new-typology">+ Nueva tipología</button>
+      </section>
+      <footer class="dialog-foot">
+        <span class="hint">Lo que cambies acá lo usan todas sus tipologías.</span>
+        <button type="submit" class="btn primary">Guardar proyecto</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="buyer-dialog">
+    <form method="dialog" id="buyer-form">
+      <h2 id="buyer-title">¿Quién la compró?</h2>
+      <input type="search" id="buyer-search" placeholder="Buscar cliente">
+      <div id="buyer-options" class="buyer-options"></div>
+      <footer class="dialog-foot">
+        <button type="button" class="btn ghost" id="buyer-cancel">Cancelar</button>
+        <button type="button" class="btn" id="buyer-none">Cliente que no pasó por el bot</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script src="/admin/admin.js?v=23"></script>
+</body>
+</html>

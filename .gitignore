@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.db
+.pytest_cache/
+.ruff_cache/
+.pgdata/
+.redisdata/
+logs/
+secrets/
+.DS_Store
+.cache/
+
+# Real listing photos uploaded in the panel stay out of git
+src/app/web/photos/PROP-*
+
+# Database + photo backups (clients' chats and phone numbers): never commit
+backups/
+
+# The agency's price lists and brochures (for agents, not public): never commit
+OficialData/
+
+# PDFs people send the bot (brochures, price lists): for the advisor only, never commit
+data/

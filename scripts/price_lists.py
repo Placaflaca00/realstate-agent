@@ -1,0 +1,179 @@
+"""Readers for the developers' price lists (PDF): every unit with its floor, typology, areas, price, status and, when
+the list has it, its payment plan. scripts/import_project.py loads what they return; run one alone to look at it:
+
+    uv run --extra import python scripts/price_lists.py lapachos "OficialData/Aires los Lapachos/...EARLY INVESTOR....pdf"
+
+Each reader returns a list of units:
+    {"code", "floor", "typology", "area_m2", "terrace_m2", "total_m2", "orientation", "price", "currency", "status",
+     "payment": [{"concepto", "monto", "cantidad"}], "details": {}}
+`typology` is the list's own word; the project spec maps it to a listing. A list is read as it is printed: when a new
+list comes, the same reader reads it (a different layout needs its reader changed, and the check at the end says so)."""
+import json
+import re
+import sys
+from pathlib import Path
+
+STATUS_WORDS = {"disponible": "disponible", "disponível": "disponible", "reservado": "reservada",
+                "reservada": "reservada", "vendido": "vendida", "vendida": "vendida"}
+
+
+def text_lines(pdf: Path) -> list[str]:
+    import pymupdf  # only to read PDFs (uv run --extra import): the importer's tests feed units directly
+
+    with pymupdf.open(pdf) as doc:
+        return [line.strip() for page in doc for line in page.get_text().splitlines()]
+
+
+def number(text: str) -> float:
+    """'1.411,73' -> 1411.73, '85.100' -> 85100."""
+    return float(text.replace(".", "").replace(",", "."))
+
+
+def unit(code: str, floor: int | None, typology: str, area: float | None, price: float | None, status: str, *,
+         terrace: float | None = None, total: float | None = None, orientation: str | None = None,
+         payment: list | None = None, details: dict | None = None) -> dict:
+    return {"code": code.upper(), "floor": floor, "typology": typology, "area_m2": area, "terrace_m2": terrace,
+            "total_m2": total, "orientation": orientation, "price": round(price) if price else None, "currency": "USD",
+            "status": status, "payment": payment or [], "details": details or {}}
+
+
+# ---------- Aires Los Lapachos (RealPy): one table per page, sold rows covered in grey ----------
+
+LAPACHOS_SIDES = {"Contrafrente": "Contrafrente", "Pando": "Frente a la calle Cadete Pando",
+                  "Lapachos": "Frente a la Avda. Los Lapachos"}
+LAPACHOS_TYPES = (("2 Dormitorios", "2 Dormitorios"), ("1 Dormitorio", "1 Dormitorio"), ("Jr", "Monoambiente Jr"))
+LAPACHOS_INSTALMENTS = 46  # the header says "46 cuotas"; checked against the list below
+SOLD_GREY = 0.8  # rows covered in grey are darker than this (sold: their prices are still in the text, hidden)
+
+
+def background(pixels, y: float, x0: float = 500, x1: float = 542) -> float:
+    """How light a row is in the Total column (page points, rendered at 100 dpi), leaving out the text's pixels."""
+    scale = 100 / 72
+    values = []
+    for x in range(int(x0 * scale), int(x1 * scale)):
+        r, g, b = pixels.pixel(x, int(y * scale))[:3]
+        if r + g + b > 300:
+            values.append((r + g + b) / 3 / 255)
+    return sum(values) / len(values) if values else 0
+
+
+def lapachos(pdf: Path) -> list[dict]:
+    """Columns: unit, side, typology, m², down payment 15%, three 5% reinforcements, possession, 46 instalments, total.
+    Whether a unit is for sale is what a person sees: the row's background on the rendered page."""
+    import pymupdf
+
+    units = []
+    with pymupdf.open(pdf) as doc:
+        if not any(f"{LAPACHOS_INSTALMENTS} cuotas" in page.get_text() for page in doc):
+            raise ValueError(f"La lista de Lapachos ya no dice «{LAPACHOS_INSTALMENTS} cuotas»: revisá el lector")
+        for page in doc:
+            words = page.get_text("words")
+            pixels = page.get_pixmap(dpi=100)
+            floors = sorted((w[1], int(re.match(r"\d+", w[4]).group())) for w in words
+                            if re.fullmatch(r"\d+(to|mo|vo|no)", w[4]))
+            letters = [(w[1], w[3], w[4]) for w in words if re.fullmatch(r"[A-K]", w[4]) and w[0] < 75]
+            for top, bottom, letter in letters:
+                middle = (top + bottom) / 2
+                floor = max((number for y, number in floors if y < top), default=None)
+                row = sorted((w[0], w[4]) for w in words if abs((w[1] + w[3]) / 2 - middle) < 3.2)
+                line = " ".join(text for _, text in row)
+                area = next((number(text) for x, text in row if re.fullmatch(r"\d+(,\d)?", text) and 190 < x < 235), None)
+                amounts = [int(text.replace(".", "")) for x, text in row
+                           if re.fullmatch(r"\d{1,3}(\.\d{3})+|\d{3,}", text) and x > 235]
+                typology = next((name for key, name in LAPACHOS_TYPES if key in line), "Monoambiente")
+                side = next((name for key, name in LAPACHOS_SIDES.items() if key in line), None)
+                for_sale = background(pixels, middle) > SOLD_GREY
+                payment = []
+                if len(amounts) == 7:
+                    down, first, second, third, possession, instalment, total = amounts
+                    refuerzos = ([{"concepto": "refuerzos", "monto": first, "cantidad": 3}] if first == second == third
+                                 else [{"concepto": f"{n} refuerzo", "monto": amount, "cantidad": 1}
+                                       for n, amount in zip(("1.er", "2.º", "3.er"), (first, second, third), strict=True)])
+                    payment = [{"concepto": "entrega", "monto": down, "cantidad": 1}, *refuerzos,
+                               {"concepto": "posesión", "monto": possession, "cantidad": 1},
+                               {"concepto": "cuotas", "monto": instalment, "cantidad": LAPACHOS_INSTALMENTS}]
+                elif for_sale:
+                    raise ValueError(f"Lapachos {floor}{letter}: la fila no tiene los 7 montos ({line})")
+                else:
+                    total = amounts[-1] if amounts else None
+                # A sold unit's price is hidden in the list: it is not kept.
+                units.append(unit(f"{floor}{letter}", floor, typology, area, total if for_sale else None,
+                                  "disponible" if for_sale else "vendida", orientation=side,
+                                  payment=payment if for_sale else []))
+    return units
+
+
+# ---------- 47th Tower (Zaramo): one row per unit, floors 8 to 41 ----------
+
+AREA = re.compile(r"\d+,\d{2}")
+
+
+def tower47(pdf: Path) -> list[dict]:
+    """Columns: unit, apartment m², parking m², private total, common m², total m², price (blank when sold), status.
+    The typology is the unit's position on the floor (01 … 08): the brochure groups them in pairs with the same plan."""
+    tokens = text_lines(pdf)
+    units, i = [], 0
+    while i < len(tokens):
+        if re.fullmatch(r"\d{3,4}", tokens[i]) and i + 1 < len(tokens) and AREA.fullmatch(tokens[i + 1]):
+            code, j, areas, price = tokens[i], i + 1, [], None
+            while j < len(tokens) and tokens[j].lower() not in STATUS_WORDS:
+                if AREA.fullmatch(tokens[j]):
+                    areas.append(number(tokens[j]))
+                elif tokens[j].startswith("$"):
+                    price = number(tokens[j][1:].strip())
+                j += 1
+            if len(areas) == 4:  # the total is blank on one row: private total + common
+                areas.append(round(areas[2] + areas[3], 2))
+            if len(areas) != 5:
+                raise ValueError(f"47th Tower {code}: esperaba 5 superficies y hay {areas}")
+            apartment, parking, private, common, total = areas
+            status = STATUS_WORDS[tokens[j].lower()]
+            units.append(unit(code, int(code[:-2]), TOWER47_TYPES[code[-2:]], apartment, price, status, total=total,
+                              details={"cochera m²": parking, "m² privativos con cochera": private,
+                                       "m² de áreas comunes": common}))
+            i = j + 1
+        else:
+            i += 1
+    return units
+
+
+TOWER47_TYPES = {"01": "Tipo 01 y 02", "02": "Tipo 01 y 02", "03": "Tipo 03 y 08", "08": "Tipo 03 y 08",
+                 "04": "Tipo 04 y 07", "07": "Tipo 04 y 07", "05": "Tipo 05 y 06", "06": "Tipo 05 y 06"}
+
+
+# ---------- Boquerón Plaza (Cresia): one list for apartments, one for offices; only units for sale ----------
+
+BOQUERON_STREET_FIX = ("calle 12 de Julio", "calle 12 de Junio")  # the list's typo: the street is 12 de Junio (brochure, map)
+
+
+def boqueron(pdf: Path) -> list[dict]:
+    """Rows: floor, unit, typology, position, covered m², [terrace m²], total m², "USD 85.100", status. The offices
+    list has no terrace column."""
+    lines = [line for line in text_lines(pdf) if line]
+    units, i = [], 0
+    while i < len(lines) - 4:
+        if re.fullmatch(r"\d{1,2}", lines[i]) and re.fullmatch(r"(OF-)?\d{3,4}", lines[i + 1]):
+            floor, code, typology, position = int(lines[i]), lines[i + 1], lines[i + 2], lines[i + 3]
+            j, areas = i + 4, []
+            while j < len(lines) and AREA.fullmatch(lines[j]):
+                areas.append(number(lines[j]))
+                j += 1
+            if not lines[j].startswith("USD") or len(areas) not in (2, 3):
+                raise ValueError(f"Boquerón {code}: no reconozco la fila ({lines[i:j + 2]})")
+            price, status = number(lines[j].removeprefix("USD").strip()), STATUS_WORDS[lines[j + 1].lower()]
+            covered, terrace, total = (areas[0], None, areas[1]) if len(areas) == 2 else areas
+            units.append(unit(code, floor, typology, covered, price, status, terrace=terrace, total=total,
+                              orientation=position.replace(*BOQUERON_STREET_FIX)))
+            i = j + 2
+        else:
+            i += 1
+    return units
+
+
+READERS = {"lapachos": lapachos, "tower47": tower47, "boqueron": boqueron}
+
+
+if __name__ == "__main__":
+    found = READERS[sys.argv[1]](Path(sys.argv[2]))
+    json.dump(found, sys.stdout, ensure_ascii=False, indent=1)
+    print(f"\n{len(found)} unidades, {sum(u['status'] == 'disponible' for u in found)} disponibles", file=sys.stderr)
