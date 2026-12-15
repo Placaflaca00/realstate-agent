@@ -7,7 +7,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...core.config import settings
-from ...models import Property, PropertyMedia, Tenant
+from ...models import Property, Tenant
+from ...services.photo_sets import listing_photos
 from ..deps import api_error, current_tenant, get_session
 
 router = APIRouter(prefix="/api/v1/public", tags=["public"])
@@ -33,13 +34,8 @@ def listing(prop: Property, media: list[str]) -> dict:
 
 
 async def media_urls(session: AsyncSession, property_ids: list) -> dict:
-    rows = await session.execute(select(PropertyMedia.property_id, PropertyMedia.url)
-                                 .where(PropertyMedia.property_id.in_(property_ids), PropertyMedia.kind == "photo")
-                                 .order_by(PropertyMedia.is_cover.desc(), PropertyMedia.sort_order))
-    grouped: dict = {}
-    for property_id, url in rows:
-        grouped.setdefault(property_id, []).append(url)
-    return grouped
+    """Each listing's photo URLs, its building's included."""
+    return {pid: [m.url for m in photos] for pid, photos in (await listing_photos(session, property_ids)).items()}
 
 
 @router.get("/site")

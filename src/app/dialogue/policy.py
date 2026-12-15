@@ -15,18 +15,21 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from ..ai.schemas import SearchFilters, SellerInfo, Understanding
 from ..core.config import settings
-from ..models import Handoff, Lead, Property, SellerOffer, Tenant, Visit
+from ..models import Handoff, Lead, Project, Property, SellerOffer, Tenant, Visit
 from ..services import knowledge, project_update, seller_offers
 from ..services.documents import KEPT, MATERIAL, PDF_LINE, WITH_PRICES, ReceivedDocument
 from ..services.google_maps import GoogleMapsClient
-from ..services.history import DialogueState, ZoneOption
+from ..services.history import BuildingOption, DialogueState, ZoneOption
+from ..services.photo_sets import AMENITY_SETS, BUILDING_SETS, asked_sets, of_sets, section_photos
 from ..services.photos import listing_photo_urls
 from ..services.project_checklist import MAX_ASKS, apply_answer, to_ask
 from ..services.property_search import fold, zone_parts
 from ..services.scheduling import VisitScheduler, human
 from ..services.units import project_of
 from . import replies as es
+from .cards import Card, Option, building_cards, group, result_cards, typology_cards
 from .facts import (
+    Pin,
     SearchOutcome,
     avoided_zone,
     card,
@@ -35,6 +38,7 @@ from .facts import (
     format_price,
     has_criteria,
     has_location,
+    lowest_price,
     normalize_code,
     overview,
     properties_by_code,
@@ -48,6 +52,7 @@ from .facts import (
 )
 from .records import discard, mark_interest, open_handoff, record_consent, record_signals, save_criteria
 from .texts import texts as r  # replies in the client's language; `es` for what agents read
+from .understanding import names_building
 from .writer import Draft
 
 logger = logging.getLogger(__name__)
@@ -77,6 +82,7 @@ SELLER_FIELDS = ("operacion", "tipo", "zona", "dormitorios", "m2", "precio")
 BROCHURE_WORDS = re.compile(r"\b(brochure|brochur|broshure|brouchure|brochu|folleto|lista de precios|tabela|pdf)\b",
                             re.IGNORECASE)
 ROOMS_MATTER = {"casa", "departamento", "duplex", "quinta"}
+MAX_PHOTOS = 10  # photos sent at once (a Telegram album)
 
 
 @dataclass
@@ -112,6 +118,8 @@ class Outcome:
     draft_offer: UUID | None = None  # brochure, step 2: its PDFs are complete, the whole project is read now
     ready_offer: UUID | None = None  # brochure, step 2: nothing more to ask the sender, the advisor gets it now
     question: UUID | None = None     # a question for the advisor, who may answer it on Telegram (services/knowledge.py)
+    cards: list[Card | Pin] = field(default_factory=list)  # sent after the reply: one message per result (cards.py)
+    closing: str | None = None       # sent after the cards: the question that ends them
 
 
 def same_zone(a: str, b: str) -> bool:
@@ -299,7 +307,7 @@ class DialogueManager:
         if prop.status != "disponible":
             return self._not_available(t, prop)
         state = t.state
-        seen_before = prop.reference_code == state.current or prop.reference_code in state.listed[:state.shown]
+        seen_before = prop.reference_code == state.current or prop.reference_code in state.seen()
         state.current = prop.reference_code
         await mark_interest(t.session, t.lead, [prop], "vista", source="foto" if from_photo else "web")
         record_signals(t.session, t.lead, [prop], "foto_cliente" if from_photo else "web")
@@ -340,13 +348,9 @@ class DialogueManager:
         found = outcome.found
         if not found:
             return Outcome(Draft("foto_no_nuestra", r.PHOTO_NOT_OURS))
-        page = self._list(t, found, outcome.total)
-        await mark_interest(t.session, t.lead, page, "sugerida", source="foto")
-        record_signals(t.session, t.lead, page, "mostrada")
-        items = [card(prop) for prop in page]
-        lines = "\n".join(r.listing_line(i, item) for i, item in enumerate(items, start=1))
-        return Outcome(Draft("parecidas", r.PHOTO_SIMILAR.format(lines=lines), facts={"propiedades": items},
-                             must_keep=[p.reference_code for p in page]))
+        page = self._list(t, found, outcome.options)
+        return await self._results(t, "parecidas", page, 1, r.PHOTO_SIMILAR_INTRO, outcome.distances,
+                                   closing=r.PHOTO_SIMILAR_CLOSING, source="foto")
 
     async def from_documents(self, t: Turn, documents: list[ReceivedDocument]) -> Outcome:
         """PDFs they sent (Captaciones, brochure mode). What each one is, the code decided (services/documents.py).
@@ -479,7 +483,9 @@ class DialogueManager:
             return
         kind = outcome.draft.kind
         if t.first_contact and kind != "error":
-            outcome.footer = r.signature(with_website=t.origin != "web")
+            # The website closes the signature, unless they came from it or the reply already gives it.
+            outcome.footer = r.signature(with_website=t.origin != "web" and
+                                         settings.public_website_url not in outcome.draft.text)
             if kind not in SELF_GREETING:
                 outcome.draft.text = r.FIRST_CONTACT_OPENING.format(name=r.name_suffix(t.lead.name)) + outcome.draft.text
             return
@@ -493,12 +499,16 @@ class DialogueManager:
             filters = t.state.filters
             search_text = r.describe_search(filters, exclusions=not has_location(filters)) if has_criteria(filters) else None
             text = r.welcome_back(t.lead.name, t.returning, search_text)
-            return Outcome(Draft("bienvenida_de_nuevo", text, facts=t.returning))
+            # Never reworded: where they left off, the catalog and the advisor must all be there.
+            return Outcome(Draft("bienvenida_de_nuevo", text, facts=t.returning, rephrase=False))
         if t.state.bot_turns:
             return Outcome(Draft("saludo", r.HELLO_AGAIN))
-        if t.first_contact:  # the advisor's own welcome, as they wrote it: never reworded
-            return Outcome(Draft("bienvenida", r.first_contact(t.lead.name, from_web=t.origin == "web"), rephrase=False))
-        return Outcome(Draft("bienvenida", r.welcome(t.lead.name), facts={"sitio_web": settings.public_website_url}))
+        # Whoever starts a chat by saying hello gets the advisor's own welcome, as they wrote it: never reworded, and
+        # signed (a new client's is signed in open_chat).
+        outcome = Outcome(Draft("bienvenida", r.first_contact(t.lead.name, from_web=t.origin == "web"), rephrase=False))
+        if not t.first_contact:
+            outcome.footer = r.signature(with_website=t.origin != "web")
+        return outcome
 
     async def _search(self, t: Turn, u: Understanding) -> Outcome:
         if u.opcion_zona and t.state.offered_zones:
@@ -533,7 +543,7 @@ class DialogueManager:
                 return Outcome(ask)
             seen = [reference]
         else:
-            codes = [state.current] if state.current else state.listed[max(state.shown - PAGE, 0):state.shown]
+            codes = [state.current] if state.current else state.last_page(PAGE)
             seen = await properties_by_code(t.session, t.tenant.id, codes) if codes else []
         if how == "mas_presupuesto":
             if filters.max_price is None:
@@ -572,17 +582,20 @@ class DialogueManager:
         search_text = r.describe_search(filters, exclusions=not has_location(filters) or outcome.excluded > 0)
         if outcome.found:
             t.state.misses = 0
-            page = self._list(t, outcome.found, outcome.total)
-            await mark_interest(t.session, t.lead, page, "sugerida")
-            record_signals(t.session, t.lead, page, "mostrada")
-            items = [card(p, outcome.distances.get(p.reference_code)) for p in page]
+            page = self._list(t, outcome.found, outcome.options)
             # A search with no zone can match many listings all over: offer where they are (an overview).
-            offer_zones = not has_location(filters) and outcome.total > PAGE
-            if offer_zones:
-                t.state.pending = "ofrecer_zonas"
-            text = r.results(items, outcome.total, search_text, sort=filters.sort, offer_zones=offer_zones)
-            draft = Draft("resultados", text, facts={"busqueda": search_text, "total": outcome.total, "propiedades": items},
-                          must_keep=[p.reference_code for p in page])
+            offer_zones = not has_location(filters) and t.state.total > PAGE
+            buildings = all(t.state.option(code) for code in t.state.listed)
+            shown_text = search_text
+            if outcome.only_en_pozo:  # to buy, only en pozo matches: said first, then what is shown is en pozo
+                shown_text = r.describe_search(filters.model_copy(update={"operation": "inversion", "stage": "en_pozo"}),
+                                               exclusions=not has_location(filters) or outcome.excluded > 0)
+            intro = r.results_intro(t.state.total, len(page), shown_text, sort=filters.sort, buildings=buildings)
+            if outcome.only_en_pozo:
+                intro = f"{r.ONLY_EN_POZO.format(search=search_text)} {intro}"
+            result = await self._results(t, "resultados", page, 1, intro, outcome.distances, offer_zones)
+            draft = result.draft
+            draft.facts = {"busqueda": search_text, "total": t.state.total}
             notes = []
             if outcome.other_currency:
                 other = r.CURRENCY_NAME["USD" if filters.currency == "PYG" else "PYG"]
@@ -590,22 +603,43 @@ class DialogueManager:
             if outcome.en_pozo:
                 notes.append(r.ALSO_EN_POZO.format(options=r.options(outcome.en_pozo)))
             draft.note = " ".join(notes) or None
-            return Outcome(draft)
+            return result
         if outcome.alternatives:
             t.state.misses += 1
+            page = self._list(t, outcome.alternatives, len(group(outcome.alternatives)))
             t.state.current = None
-            page = self._list(t, outcome.alternatives, len(outcome.alternatives))
-            items = [card(p, outcome.distances.get(p.reference_code)) for p in page]
-            draft = Draft("alternativas", r.alternatives(items, search_text),
-                          facts={"busqueda": search_text, "propiedades": items}, must_keep=[p.reference_code for p in page])
+            result = await self._results(t, "alternativas", page, 1, r.ALTERNATIVES_INTRO.format(search=search_text),
+                                         outcome.distances, closing=r.ALTERNATIVES_CLOSING)
+            draft = result.draft
+            draft.facts = {"busqueda": search_text}
             if outcome.excluded:
                 # What does match is in a zone or type the client ruled out: worth knowing, and theirs to choose.
                 draft.note = r.ALSO_EXCLUDED.format(names=r.excluded_names(filters), options=r.options(outcome.excluded))
                 t.state.pending = "ver_descartadas"
             if t.state.misses >= settings.searches_before_offering_agent:
-                self._offer_agent(t, draft)
-            return Outcome(draft)
+                self._offer_agent(t, draft, result)
+            return result
         return self._nothing(t, filters, outcome, search_text)
+
+    async def _results(self, t: Turn, kind: str, page: list[Option], start: int, intro: str,
+                       distances: dict[str, list[str]], offer_zones: bool = False, closing: str | None = None,
+                       source: str = "conversation") -> Outcome:
+        """A page of results: the intro, then one message per result (its photos and card), then the question. The
+        listings shown are recorded as suggested to the client."""
+        state = t.state
+        shown = [prop for option in page for prop in option.props]
+        await mark_interest(t.session, t.lead, shown, "sugerida", source=source)
+        record_signals(t.session, t.lead, shown, "mostrada")
+        cards = await result_cards(t.session, page, start, distances, state.filters)
+        left = max(state.total - state.shown, 0)
+        if closing is None:
+            closing = r.results_closing(left, state.total, all(option.project for option in page), offer_zones)
+            if offer_zones:
+                state.pending = "ofrecer_zonas"
+            elif left:
+                state.pending = "ofrecer_mas"
+        return Outcome(Draft(kind, intro, must_keep=[p.reference_code for p in shown], rephrase=False), cards=cards,
+                       closing=closing)
 
     async def _overview(self, t: Turn, u: Understanding) -> Outcome:
         by = u.resumen_por or "zona"
@@ -626,7 +660,8 @@ class DialogueManager:
         if problem := self._place_problem(result):
             return problem
         state = t.state
-        state.listed, state.shown, state.total, state.current, state.offered_zones = [], 0, 0, None, []
+        state.forget_results()
+        state.offered_zones = []
         search_text = r.describe_search(filters) if has_criteria(filters) else None
         if not result.total:
             return self._nothing(t, filters, result, search_text or r.EVERYTHING_PUBLISHED)
@@ -678,7 +713,7 @@ class DialogueManager:
         """Nothing matches. If something does in what the client ruled out, say so and offer it; else what to change."""
         state = t.state
         state.misses += 1
-        state.current, state.listed, state.shown, state.total = None, [], 0, 0
+        state.forget_results()
         if outcome.other_currency:
             other = r.CURRENCY_NAME["USD" if filters.currency == "PYG" else "PYG"]
             draft = Draft("otra_moneda", r.ASK_OTHER_CURRENCY.format(search=search_text, other=other,
@@ -699,6 +734,11 @@ class DialogueManager:
 
     async def _more(self, t: Turn, u: Understanding) -> Outcome:
         state = t.state
+        opened = state.building_name
+        if state.building:
+            if state.typologies_shown < len(state.typologies):
+                return await self._more_typologies(t)
+            state.close_building()  # all of the building's seen: "ver más" is the other results
         if not state.listed and has_criteria(state.filters):
             return await self.run_search(t, state.filters)  # after an overview, "mostrame" means the listings
         total = max(state.total, len(state.listed))
@@ -708,46 +748,84 @@ class DialogueManager:
                 return Outcome(Draft("sin_mas", r.MORE_THAN_LISTED.format(shown=len(state.listed), total=total)))
             return Outcome(Draft("sin_mas", r.NO_MORE))
         codes = state.listed[state.shown:state.shown + PAGE]
-        page = await properties_by_code(t.session, t.tenant.id, codes)
+        page = await self._options(t, codes)
         start, state.shown = state.shown + 1, state.shown + len(codes)
         if not page:
             return Outcome(Draft("sin_mas", r.NO_MORE))
-        record_signals(t.session, t.lead, page, "mostrada")
-        items = [card(p) for p in page]
         search_text = r.describe_search(state.filters) if state.filters else r.YOUR_SEARCH
-        return Outcome(Draft("resultados", r.results(items, total, search_text, start=start),
-                             facts={"propiedades": items}, must_keep=[p.reference_code for p in page]))
+        buildings = all(option.project for option in page)
+        intro = r.OTHER_RESULTS.format(name=opened) if opened else \
+            r.results_intro(total, len(page), search_text, start=start, buildings=buildings)
+        return await self._results(t, "resultados", page, start, intro, {})
+
+    async def _more_typologies(self, t: Turn) -> Outcome:
+        state = t.state
+        codes = state.typologies[state.typologies_shown:state.typologies_shown + PAGE]
+        page = await properties_by_code(t.session, t.tenant.id, codes)
+        start, state.typologies_shown = state.typologies_shown + 1, state.typologies_shown + len(codes)
+        if not page:
+            return Outcome(Draft("sin_mas", r.NO_MORE))
+        record_signals(t.session, t.lead, page, "mostrada")
+        cards = await typology_cards(t.session, page, start, state.building_name)
+        return Outcome(Draft("tipologias", r.MORE_OF_BUILDING.format(name=state.building_name),
+                             must_keep=[p.reference_code for p in page], rephrase=False),
+                       cards=cards, closing=self._building_closing(t))
 
     async def _discard(self, t: Turn, u: Understanding) -> Outcome:
         """ "Esa no me gusta": the listing is not offered again in this client's searches."""
         state = t.state
         if u.todas:  # "ninguna me gusta": every listing on the last page shown
-            codes = state.listed[max(state.shown - PAGE, 0):state.shown] or ([state.current] if state.current else [])
+            view, shown = state.in_view()
+            codes = state.last_page(PAGE) or ([state.current] if state.current else [])
             props = await properties_by_code(t.session, t.tenant.id, codes)
             if not props:
                 return Outcome(Draft("cual_propiedad", r.WHICH_PROPERTY, rephrase=False))
-            text = r.DISCARDED_ALL.format(count=len(props)) if len(props) > 1 else \
+            count = len(view[max(shown - PAGE, 0):shown]) or len(props)  # a building counts once
+            text = r.DISCARDED_ALL.format(count=count) if count > 1 else \
                 r.DISCARDED.format(title=props[0].title, code=props[0].reference_code)
         else:
-            prop, ask = await self._resolve(t, u)
+            prop, option, ask = await self._option(t, u)
             if ask:
                 return Outcome(ask)
-            props = [prop]
-            text = r.DISCARDED.format(title=prop.title, code=prop.reference_code)
+            props = await properties_by_code(t.session, t.tenant.id, option.codes) if option else [prop]
+            text = r.DISCARDED_BUILDING.format(name=option.name) if option else \
+                r.DISCARDED.format(title=prop.title, code=prop.reference_code)
         record_signals(t.session, t.lead, props, "descartada", t.text)  # their words say why, if they said it
         for prop in props:
             await discard(t.session, t.lead, prop)
-            if prop.reference_code in state.listed:
-                if state.listed.index(prop.reference_code) < state.shown:
-                    state.shown -= 1
-                state.listed.remove(prop.reference_code)
-                state.total = max(state.total - 1, len(state.listed))
-            if state.current == prop.reference_code:
-                state.current = None
+            self._forget(t, prop.reference_code)
+        if state.building and state.typologies_shown < len(state.typologies):
+            state.pending = "ofrecer_mas"
+            return Outcome(Draft("descartada", f"{text} {r.SHOW_OTHERS}", rephrase=False))
         if state.shown < len(state.listed):
             state.pending = "ofrecer_mas"
             return Outcome(Draft("descartada", f"{text} {r.SHOW_OTHERS}", rephrase=False))
         return Outcome(Draft("descartada", f"{text} {r.CHANGE_SOMETHING}", rephrase=False))
+
+    def _forget(self, t: Turn, code: str) -> None:
+        """A discarded listing leaves the lists the client pages through (a building, with its last typology)."""
+        state = t.state
+        if code in state.typologies:
+            if state.typologies.index(code) < state.typologies_shown:
+                state.typologies_shown -= 1
+            state.typologies.remove(code)
+            if not state.typologies:
+                state.close_building()
+        holder = next((b for b in state.buildings if code in b.codes), None)
+        if holder and len(holder.codes) > 1:
+            if holder.codes[0] == code and code in state.listed:
+                state.listed[state.listed.index(code)] = holder.codes[1]
+            holder.codes.remove(code)
+        else:
+            if holder:
+                state.buildings.remove(holder)
+            if code in state.listed:
+                if state.listed.index(code) < state.shown:
+                    state.shown -= 1
+                state.listed.remove(code)
+                state.total = max(state.total - 1, len(state.listed))
+        if state.current == code:
+            state.current = None
 
     async def _similar(self, t: Turn, u: Understanding) -> Outcome:
         """ "¿Tenés otra como esa?": same operation and type, price within 25%, outside the zones ruled out."""
@@ -768,25 +846,23 @@ class DialogueManager:
         if not found:
             return Outcome(Draft("sin_parecidas", r.SIMILAR_NONE.format(title=prop.title, code=prop.reference_code)))
         await self._remember(t, filters)
-        total = outcome.total - (len(outcome.found) - len(found))
+        others = group(outcome.found)
+        total = outcome.options - (len(others) - len(group(found)))
         page = self._list(t, found, total)
-        await mark_interest(t.session, t.lead, page, "sugerida")
-        record_signals(t.session, t.lead, page, "mostrada")
-        items = [card(p) for p in page]
         intro = r.SIMILAR_INTRO.format(title=prop.title, code=prop.reference_code, search=r.describe_search(filters))
-        return Outcome(Draft("parecidas", r.results(items, total, "", intro=intro), facts={"propiedades": items},
-                             must_keep=[p.reference_code for p in page]))
+        return await self._results(t, "parecidas", page, 1, intro, outcome.distances)
 
     async def _compare(self, t: Turn, u: Understanding) -> Outcome:
         """Side by side, from the database: never an opinion on which is better."""
         state = t.state
         codes = [code for code in (normalize_code(c) for c in u.codigos) if code]
+        view, shown = state.in_view()
         for position in u.posiciones:
-            index = len(state.listed) - 1 if position == -1 else position - 1
-            if 0 <= index < len(state.listed):
-                codes.append(state.listed[index])
+            index = len(view) - 1 if position == -1 else position - 1
+            if 0 <= index < len(view):
+                codes.append(view[index])
         if not codes:
-            codes = state.listed[max(state.shown - PAGE, 0):state.shown]
+            codes = view[max(shown - PAGE, 0):shown]
         props = await properties_by_code(t.session, t.tenant.id, list(dict.fromkeys(codes))[:3])
         if len(props) < 2:
             return Outcome(Draft("cual_comparar", r.WHICH_TO_COMPARE, rephrase=False))
@@ -818,9 +894,11 @@ class DialogueManager:
         return Outcome(Draft("consulta_asesor", text if handoff else r.AGENT_ALREADY), handoff=handoff, question=asked.id)
 
     async def _details(self, t: Turn, u: Understanding) -> Outcome:
-        prop, ask = await self._resolve(t, u)
+        prop, option, ask = await self._option(t, u)
         if ask:
             return Outcome(ask)
+        if option:
+            return await self._open_building(t, option)
         if prop.status != "disponible":
             return self._not_available(t, prop)
         t.state.current = prop.reference_code
@@ -831,8 +909,41 @@ class DialogueManager:
         return Outcome(Draft("detalle", r.detail(item), facts={"propiedad": item}, must_keep=[prop.reference_code],
                              rephrase=False), listing=prop)
 
+    async def _open_building(self, t: Turn, option: BuildingOption) -> Outcome:
+        """ "La 2", "el de Lapachos": the building, its photos and card, its map pin, and its typologies that match
+        (3 at a time, each with its own photos)."""
+        state = t.state
+        props = await properties_by_code(t.session, t.tenant.id, option.codes)
+        if not props:
+            return self._not_available(t, await find_property(t.session, t.tenant.id, option.codes[0]))
+        currency = props[0].currency
+        props.sort(key=lambda p: (p.currency != currency, lowest_price(p)))  # the cheapest first
+        state.building, state.building_name = option.project, option.name
+        state.typologies = [p.reference_code for p in props]
+        page = props[:PAGE]
+        state.typologies_shown = len(page)
+        state.current = props[0].reference_code if len(props) == 1 else None
+        await mark_interest(t.session, t.lead, page, "vista")
+        record_signals(t.session, t.lead, page, "detalle")
+        cards = await building_cards(t.session, props, page, state.filters)
+        return Outcome(Draft("edificio", r.BUILDING_INTRO.format(name=option.name), facts={"edificio": option.name},
+                             must_keep=[p.reference_code for p in page], rephrase=False),
+                       listing=props[0], cards=cards, closing=self._building_closing(t))
+
+    def _building_closing(self, t: Turn) -> str:
+        """What to do with the typologies shown; "ver más" for the rest of them, else for the other results."""
+        state = t.state
+        left = len(state.typologies) - state.typologies_shown
+        closing = r.building_closing(left)
+        others = max(state.total, len(state.listed)) - state.shown
+        if not left and others > 0:
+            closing += r.OTHER_LEFT if others == 1 else r.OTHERS_LEFT.format(count=others)
+        if left or others:
+            state.pending = "ofrecer_mas"
+        return closing
+
     async def _question(self, t: Turn, u: Understanding) -> Outcome:
-        prop, ask = await self._resolve(t, u)
+        prop, ask = await self._resolve(t, u, building_ok=True)
         if ask:
             return Outcome(ask)
         if prop.status != "disponible":
@@ -842,24 +953,79 @@ class DialogueManager:
         item = details(prop, await siblings_of(t.session, prop))
         # Checked just above, so "¿sigue disponible?" gets a yes instead of "no tengo ese dato".
         facts = {"propiedad": item | {"disponible": "sí, sigue disponible"}}
+        # "¿Tiene quincho?" when the listing says "área gourmet": the same words the photo sets go by.
+        asked = set(asked_sets(u.pregunta or t.text)) & set(AMENITY_SETS.values())
+        if has := {key: [a for a in prop.amenities or [] if key in asked_sets(a)] for key in sorted(asked)}:
+            facts["lo_que_pregunta_segun_la_ficha"] = {key: f"sí, figura como: {', '.join(found)}" if found else
+                                                       "la ficha no lo menciona" for key, found in has.items()}
         if learned := await knowledge.answers_for(t.session, prop):  # what the advisor answered before and kept
             facts["respuestas_de_la_asesora"] = learned
         return Outcome(Draft("respuesta_pregunta", r.question_fallback(item), facts=facts,
                              question=u.pregunta or t.text), listing=prop)
 
     async def _photos(self, t: Turn, u: Understanding) -> Outcome:
-        prop, ask = await self._resolve(t, u)
+        """Its photos, or only those of what they ask to see ("fotos de la pileta"): the photos in that set
+        (services/photo_sets.py), a building's after its cover. A set without photos is said, never filled with others."""
+        state = t.state
+        sets = asked_sets(t.text)
+        of_building = bool(sets) and set(sets) <= BUILDING_SETS  # the pool of a typology is its building's
+        prop, option, ask = await self._option(t, u, building_ok=not sets or of_building)
         if ask:
             return Outcome(ask)
         if prop.status != "disponible":
             return self._not_available(t, prop)
-        t.state.current = prop.reference_code
         record_signals(t.session, t.lead, [prop], "fotos")
-        photos = await listing_photo_urls(t.session, prop.id)
+        if option is None:
+            state.current = prop.reference_code
+        project = project_of(prop)
+        if project and (option or of_building):
+            name = project.name
+            building = (await section_photos(t.session, project_ids=[project.id])).get(project.id, [])
+            if sets and not of_building:  # "los planos de Lapachos": each typology's own
+                typologies = option.codes if option else [prop.reference_code]
+                found = await properties_by_code(t.session, t.tenant.id, typologies)
+                own = await section_photos(t.session, property_ids=[p.id for p in found])
+                photos = of_sets([m for p in found for m in own.get(p.id, [])], sets)
+            elif sets:
+                photos = of_sets(building, sets)
+                photos = [m for m in building[:1] if photos and m not in photos] + photos  # never a pool photo alone
+            else:
+                photos = building
+        else:
+            name = f"{prop.title} ({prop.reference_code})"
+            urls = await listing_photo_urls(t.session, prop.id)
+            if not sets:
+                if not urls:
+                    return Outcome(Draft("sin_fotos", r.NO_PHOTOS.format(title=prop.title, code=prop.reference_code)),
+                                   listing=prop)
+                return Outcome(Draft("fotos", r.PHOTOS.format(title=prop.title, code=prop.reference_code),
+                                     rephrase=False), photos=urls, listing=prop)
+            own = (await section_photos(t.session, property_ids=[prop.id])).get(prop.id, [])
+            photos = of_sets(own, sets)
         if not photos:
-            return Outcome(Draft("sin_fotos", r.NO_PHOTOS.format(title=prop.title, code=prop.reference_code)), listing=prop)
-        return Outcome(Draft("fotos", r.PHOTOS.format(title=prop.title, code=prop.reference_code), rephrase=False),
-                       photos=photos, listing=prop)
+            return self._no_photos_of(t, prop, name, sets)
+        text = r.PHOTOS_OF.format(of_what=r.of_sets(sets), name=name) if sets else r.BUILDING_PHOTOS.format(name=name)
+        return Outcome(Draft("fotos", text, rephrase=False), photos=[m.url for m in photos[:MAX_PHOTOS]], listing=prop)
+
+    def _no_photos_of(self, t: Turn, prop: Property, name: str, sets: list[str]) -> Outcome:
+        """No photo shows what they asked to see: said as it is (the listing says it has it, or does not say), and the
+        advisor offered, who can send them."""
+        if not sets:
+            return Outcome(Draft("sin_fotos", r.NO_PHOTOS.format(title=prop.title, code=prop.reference_code)),
+                           listing=prop)
+        amenity_sets = set(AMENITY_SETS.values())
+        said = set(asked_sets(" ".join(prop.amenities or []))) & amenity_sets
+        what, of_what = r.set_names(sets), r.of_sets(sets)
+        if not set(sets) <= amenity_sets:
+            text = r.NO_PHOTOS_OF_ROOM.format(of_what=of_what, name=name, advisor=r.advisor())
+        elif said & set(sets):
+            text = r.NO_PHOTOS_OF.format(of_what=of_what, name=name, advisor=r.advisor())
+        else:
+            text = r.NOT_IN_LISTING.format(what=what, name=name, advisor=r.advisor())
+        # "Sí": the advisor gets the request, as a question she can answer (services/knowledge.py).
+        t.state.pending = "ofrecer_asesor"
+        t.state.open_question = (prop.reference_code, f"¿Me pueden mandar fotos {es.of_sets(sets)}?")
+        return Outcome(Draft("sin_fotos_de", text, rephrase=False), listing=prop)
 
     async def _visit(self, t: Turn, u: Understanding) -> Outcome:
         state = t.state
@@ -870,7 +1036,7 @@ class DialogueManager:
         if choosing:
             prop, ask = await find_property(t.session, t.tenant.id, state.visit_for), None
         else:
-            prop, ask = await self._resolve(t, u)
+            prop, ask = await self._resolve(t, u, building_ok=True)
         if ask:
             return Outcome(ask)
         if prop is None or prop.status != "disponible":
@@ -1074,20 +1240,36 @@ class DialogueManager:
 
     # ---------- helpers ----------
 
-    def _list(self, t: Turn, found: list[Property], total: int) -> list[Property]:
-        """Remember the listings found (so "la primera" or "ver más" work) and return the first page."""
-        t.state.listed = [p.reference_code for p in found]
-        t.state.total = max(total, len(found))
-        page = found[:PAGE]
-        t.state.shown = len(page)
-        t.state.current = page[0].reference_code if len(found) == 1 else None
+    def _list(self, t: Turn, found: list[Property], total: int) -> list[Option]:
+        """Remember the results found, a building once (so "la primera" or "ver más" work), and return the first
+        page. `total`: how many results there are in all."""
+        state, options = t.state, group(found)
+        state.close_building()
+        state.listed = [option.code for option in options]
+        state.buildings = [BuildingOption(project=str(o.project.id), name=o.name, codes=[p.reference_code for p in o.props])
+                           for o in options if o.project]
+        state.total = max(total, len(options))
+        page = options[:PAGE]
+        state.shown = len(page)
+        state.current = found[0].reference_code if len(found) == 1 else None
         return page
 
-    def _offer_agent(self, t: Turn, draft: Draft) -> None:
-        """Offered once per session: the client says yes or no to it next turn (decided by code, see _yes/_no)."""
+    async def _options(self, t: Turn, codes: list[str]) -> list[Option]:
+        """The results these codes of `listed` stand for, with what is still available."""
+        state = t.state
+        found = {p.reference_code: p for p in await properties_by_code(t.session, t.tenant.id, state.expand(codes))}
+        options = [Option([found[c] for c in state.codes_of(code) if c in found]) for code in codes]
+        return [option for option in options if option.props]
+
+    def _offer_agent(self, t: Turn, draft: Draft, results: Outcome | None = None) -> None:
+        """Offered once per session: the client says yes or no to it next turn (decided by code, see _yes/_no). After
+        `results`, it closes them (after their cards)."""
         if t.state.agent_offered or t.state.pending:  # one question per message
             return
-        draft.text += "\n\n" + r.OFFER_AGENT
+        if results is not None and results.closing:
+            results.closing += "\n\n" + r.OFFER_AGENT
+        else:
+            draft.text += "\n\n" + r.OFFER_AGENT
         t.state.agent_offered, t.state.pending = True, "ofrecer_asesor"
 
     def _ask_recommendations(self, t: Turn, draft: Draft) -> None:
@@ -1123,29 +1305,70 @@ class DialogueManager:
         t.state.warned.append(prop.reference_code)
         draft.note = note
 
-    async def _resolve(self, t: Turn, u: Understanding) -> tuple[Property | None, Draft | None]:
-        """The listing the client means: a code they gave, a position in the last list, the one being talked about,
-        or the only one listed. Otherwise a question asking which one."""
+    async def _resolve(self, t: Turn, u: Understanding, building_ok: bool = False) -> tuple[Property | None, Draft | None]:
+        """The listing the client means (for a building of the results, its first typology)."""
+        prop, _, ask = await self._option(t, u, building_ok)
+        return prop, ask
+
+    async def _option(self, t: Turn, u: Understanding, building_ok: bool = False
+                      ) -> tuple[Property | None, BuildingOption | None, Draft | None]:
+        """The listing the client means: a code they gave, a position in the list they look at, a building they name,
+        the one being talked about, or the only one listed. Otherwise a question asking which one. The building too
+        when they mean a building ("la 2" among the results, "el de Lapachos"), not one of its typologies; then the
+        listing is its first typology. `building_ok`: with a building open and no typology named, the building is meant
+        (a question about it, a visit to it)."""
         state = t.state
+        codes, shown = state.in_view()
         code = normalize_code(u.codigo)
-        if not code and u.posicion and state.listed:
-            index = len(state.listed) - 1 if u.posicion == -1 else u.posicion - 1
-            if 0 <= index < len(state.listed):
-                code = state.listed[index]
+        if not code and u.posicion and codes:
+            index = len(codes) - 1 if u.posicion == -1 else u.posicion - 1
+            if 0 <= index < len(codes):
+                code = codes[index]
+                if not state.building and (option := state.option(code)):
+                    return await self._building_listing(t, option), option, None
+        if not code and (option := await self._named_building(t)):
+            return await self._building_listing(t, option), option, None
         if not code:
-            code = state.current or (state.listed[0] if len(state.listed) == 1 else None)
+            code = state.current or (codes[0] if len(codes) == 1 else None)
+            if code and not state.building and (option := state.option(code)):
+                return await self._building_listing(t, option), option, None
+        if not code and state.building and building_ok:
+            option = BuildingOption(project=state.building, name=state.building_name or "", codes=state.typologies)
+            return await self._building_listing(t, option), option, None
         if not code:
-            shown = await properties_by_code(t.session, t.tenant.id, state.listed[:max(state.shown, PAGE)])
-            if shown:
+            visible = codes[:max(shown, PAGE)]
+            found = {p.reference_code: p for p in await properties_by_code(t.session, t.tenant.id, visible)}
+            labels = [(None, b.name) if not state.building and (b := state.option(c)) else (c, found[c].title)
+                      for c in visible if c in found]
+            if labels:
                 state.pending = "elegir_propiedad"
                 state.choosing_for, state.choosing_question = u.intent, u.pregunta
-                return None, Draft("elegir_propiedad", r.which_property([(p.reference_code, p.title) for p in shown]),
-                                   rephrase=False)
-            return None, Draft("cual_propiedad", r.WHICH_PROPERTY, rephrase=False)
+                return None, None, Draft("elegir_propiedad", r.which_property(labels), rephrase=False)
+            return None, None, Draft("cual_propiedad", r.WHICH_PROPERTY, rephrase=False)
         prop = await find_property(t.session, t.tenant.id, code)
         if prop is None:
-            return None, Draft("codigo_inexistente", r.UNKNOWN_CODE.format(code=code), rephrase=False)
-        return prop, None
+            return None, None, Draft("codigo_inexistente", r.UNKNOWN_CODE.format(code=code), rephrase=False)
+        return prop, None, None
+
+    async def _building_listing(self, t: Turn, option: BuildingOption) -> Property | None:
+        """The typology that stands for a building: its first one still available (else its first, to say so)."""
+        available = await properties_by_code(t.session, t.tenant.id, option.codes)
+        return available[0] if available else await find_property(t.session, t.tenant.id, option.codes[0])
+
+    async def _named_building(self, t: Turn) -> BuildingOption | None:
+        """A building the client names ("el de Lapachos", "fotos de la pileta del 47th"): one of the results, else any
+        of the agency's (with all its typologies for sale). Only when exactly one is named."""
+        text = fold(t.text)
+        named = [b for b in t.state.buildings if names_building(b.name, text)]
+        if named:
+            return named[0] if len(named) == 1 else None
+        projects = [p for p in await t.session.scalars(select(Project).where(Project.tenant_id == t.tenant.id))
+                    if names_building(p.name, text)]
+        if len(projects) != 1:
+            return None
+        codes = list(await t.session.scalars(select(Property.reference_code).where(
+            Property.project_id == projects[0].id, Property.status == "disponible").order_by(Property.price)))
+        return BuildingOption(project=str(projects[0].id), name=projects[0].name, codes=codes) if codes else None
 
     def _parse(self, value: str | None) -> datetime | None:
         if not value:

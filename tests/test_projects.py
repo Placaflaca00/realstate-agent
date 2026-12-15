@@ -21,7 +21,7 @@ from app.models import (
     PropertyStatusHistory,
     PropertyUnit,
 )
-from app.services import outreach, photos
+from app.services import outreach, photo_sets, photos
 from app.services.units import refresh_listing, set_price, summary
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -264,8 +264,14 @@ async def test_the_importer_loads_each_typology_with_its_units_and_photos_and_wa
     assert studio.project.price_valid_until == date(2026, 10, 31)
     pictures = list(await session.scalars(select(PropertyMedia).where(PropertyMedia.property_id == studio.id)
                                           .order_by(PropertyMedia.sort_order)))
-    assert [p.is_cover for p in pictures] == [True, False, False]
-    assert report[1].startswith("  PROP-001 Monoambiente: 2 de 3 disponibles, desde USD 53.043, borrador (nueva), 3 fotos")
+    assert [p.is_cover for p in pictures] == [True, False]  # its own; the tower is the building's, kept once
+    building = list(await session.scalars(select(PropertyMedia).where(PropertyMedia.project_id == studio.project_id)))
+    assert len(building) == 1 and building[0].is_cover and building[0].url.startswith("/photos/EDIF-")
+    shown = await photo_sets.listing_photos(session, [p.id for p in props.values()])
+    assert [m.id for m in shown[studio.id]] == [building[0].id, *(p.id for p in pictures)]
+    assert [m.id for m in shown[props["1 dormitorio"].id]] == [building[0].id]
+    assert report[0].endswith("4 unidades en la lista, 1 foto del edificio")
+    assert report[1].startswith("  PROP-001 Monoambiente: 2 de 3 disponibles, desde USD 53.043, borrador (nueva), 2 fotos")
 
     studio.title = "Editado por un asesor"
     await session.commit()
@@ -278,7 +284,7 @@ async def test_the_importer_loads_each_typology_with_its_units_and_photos_and_wa
     assert units["13A"].status == "vendida" and units["13A"].price == 53_839  # not on the new list: sold
     history = list(await session.scalars(select(PropertyPriceHistory)))
     assert [(h.unit_code, h.old_price, h.new_price) for h in history] == [("12A", 53_043, 50_000)]
-    assert len(list(await session.scalars(select(PropertyMedia)))) == 3 + 1  # no photos added again
+    assert len(list(await session.scalars(select(PropertyMedia)))) == 1 + 2  # no photos added again
     one = props["1 dormitorio"]
     await session.refresh(one)
     assert [u.code for u in one.units] == ["12H", "14H"]
@@ -287,11 +293,6 @@ async def test_the_importer_loads_each_typology_with_its_units_and_photos_and_wa
 async def test_the_importer_refuses_a_list_with_a_typology_it_does_not_know(session, tenant, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="no conoce"):
         await run_import(session, tenant, tmp_path, monkeypatch, [listed("12A", "Penthouse", 300_000)])
-
-
-def test_a_typology_shows_its_own_photos_first_then_the_projects_without_repeating():
-    assert import_project.photo_list({"shared_photos": ["a", "b"]}, {"photos": ["b", "c"]}) == ["b", "c", "a"]
-    assert import_project.photo_list({"shared_photos": ["a"]}, {"photos": ["c"], "replace_shared": True}) == ["c"]
 
 
 # ---------- the public catalog (a static site apart from the backend) ----------

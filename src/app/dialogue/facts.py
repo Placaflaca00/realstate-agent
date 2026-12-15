@@ -19,6 +19,7 @@ from ..services.property_search import (
     PropertyMatch,
     ResolvedPlace,
     SearchPage,
+    count_options,
     count_properties,
     fold,
     resolve_places,
@@ -28,7 +29,7 @@ from ..services.property_search import (
 )
 from ..services.public_location import rounded_distance
 from ..services.scheduling import human
-from ..services.units import for_sale, from_price, project_facts, project_of, units_of
+from ..services.units import for_sale, from_price, money, project_facts, project_of, units_of
 from ..services.units import summary as units_summary
 from ..services.units import today as agency_today
 
@@ -41,6 +42,8 @@ MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agost
 MONTHS_PT = ("janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro",
              "novembro", "dezembro")
 MAX_LISTED = 30  # codes kept from one search ("ver más" pages through them); the total is counted apart
+# What each unit of a building has inside, not the building: left out of the building's amenities.
+UNIT_AMENITIES = {"balcon", "placard", "lavadero", "vestidor", "dependencia", "cocina", "parrilla", "terraza propia"}
 # Codes as clients type them: "PROP-002", "prop 2", "Prop002", "demo-5".
 CODE_IN_TEXT = re.compile(r"\b(prop|demo)[\s\-_]*0*(\d{1,4})\b", re.IGNORECASE)
 
@@ -127,6 +130,88 @@ def details(prop: Property, siblings: list[Property] | None = None) -> dict:
     return {key: value for key, value in data.items() if value not in (None, "", [])}
 
 
+def area_span(areas: list[float | None]) -> str | None:
+    """ "45 a 110 m²" """
+    sizes = sorted(a for a in areas if a)
+    if not sizes:
+        return None
+    low, high = format_area(sizes[0]), format_area(sizes[-1])
+    if low == high:
+        return low
+    return f"{low.removesuffix(' m²')} a {high}" if low.endswith(" m²") and high.endswith(" m²") else f"{low} a {high}"
+
+
+def lowest_price(prop: Property) -> int:
+    selling = for_sale(prop)
+    return min(unit.price for unit in selling) if selling else prop.price
+
+
+def building(props: list[Property], distances: list[str] | None = None, wanted: list[str] = ()) -> dict:
+    """What a client may know about a building at a glance, from its typologies (`props`). What all of them have is
+    the building's (its pool, its gym), but not what is inside each unit. `wanted`: amenities the client asked for,
+    said first."""
+    first, project = props[0], project_of(props[0])
+    currencies = [p.currency for p in props]
+    currency = max(set(currencies), key=currencies.count)
+    shared = [a for a in first.amenities or [] if "aparte" not in a and fold(a) not in UNIT_AMENITIES
+              and all(a in (p.amenities or []) for p in props)]
+    asked = [fold(w) for w in wanted]
+    shared.sort(key=lambda a: not any(w in fold(a) or fold(a) in w for w in asked))
+    deliveries = [p.delivery_date for p in props if p.delivery_date]
+    several = len(props) > 1 or len({unit.price for unit in for_sale(first)}) > 1
+    data = {
+        "edificio": project.name if project else first.title, "desarrolladora": project.developer if project else None,
+        "tipologias": len(props), "tipos": list(dict.fromkeys(p.property_type for p in props)),
+        "dormitorios": sorted({p.bedrooms for p in props if p.bedrooms is not None and p.property_type != "oficina"}),
+        "superficies": area_span([p.built_area_m2 for p in props]),
+        "precio": pick("desde {price}", "a partir de {price}").format(
+            price=money(min(lowest_price(p) for p in props if p.currency == currency), currency))
+        if several else format_price(first.price, first.currency, first.operation),
+        "ciudad": first.city, "barrio": first.neighborhood, "referencia_ubicacion": first.location_reference,
+        "comodidades": shared, "distancias": distances or [], "codigos": [p.reference_code for p in props],
+    }
+    if any(p.stage == "en_pozo" for p in props):
+        data["en_pozo"], data["entrega"] = True, month_year(min(deliveries)) if deliveries else None
+    if any(units_of(p) for p in props):
+        data["unidades_disponibles"] = sum(len(for_sale(p)) for p in props)
+    if first.show_exact_address and first.address:
+        data["direccion"] = first.address
+    if project and project.construction:
+        data["obra"] = project.construction
+    if project and project.payment_plan:
+        data["plan_de_pago"] = project.payment_plan
+    return {key: value for key, value in data.items() if value not in (None, "", [])}
+
+
+@dataclass(frozen=True)
+class Pin:
+    """A place on the map, sent as a map pin (Telegram: a venue; WhatsApp: a location message)."""
+
+    latitude: float
+    longitude: float
+    name: str
+    address: str
+
+
+def pin(props: list[Property], name: str) -> Pin | None:
+    """Where a building (or a listing) is: its exact point when the agency shows its address, else its public point
+    (shifted, services/public_location.py). Always the same listing's point, so the shifted points of a building's
+    typologies are never sent side by side."""
+    located = sorted((p for p in props if p.latitude is not None), key=lambda p: p.reference_code)
+    if not located:
+        return None
+    first = located[0]
+    place = ", ".join(part for part in (first.neighborhood, first.city) if part)
+    if first.show_exact_address and first.address:
+        rest = [part for part in (first.neighborhood, first.city) if part and fold(part) not in fold(first.address)]
+        return Pin(first.latitude, first.longitude, name, ", ".join([first.address, *rest]))
+    if first.public_latitude is None:
+        return None
+    return Pin(first.public_latitude, first.public_longitude, name,
+               pick("Zona aproximada: {place}", "Região aproximada: {place}").format(
+                   place=first.location_reference or place))
+
+
 async def siblings_of(session: AsyncSession, prop: Property) -> list[Property]:
     """The other typologies of the same project that are still for sale."""
     if prop.project_id is None:
@@ -155,9 +240,11 @@ async def properties_by_code(session: AsyncSession, tenant_id: UUID, codes: list
 class SearchOutcome:
     found: list[Property] = field(default_factory=list)
     total: int = 0  # every listing that matches, not only the ones kept in `found`
+    options: int = 0  # the results they make: a building's typologies count once
     excluded: int = 0  # listings that would match but are in a zone or of a type the client does not want
     other_currency: int = 0  # listings that match except that their price is in the other currency (no rate set)
     en_pozo: int = 0  # a search to buy: listings en pozo that match too (offered to invest, not shown as for sale)
+    only_en_pozo: bool = False  # a search to buy that only matches listings en pozo: `found` are those
     relaxed: list[tuple[str, int]] = field(default_factory=list)  # nothing found: ("precio", 4) = 4 without the budget
     alternatives: list[Property] = field(default_factory=list)  # same area, other criteria relaxed
     distances: dict[str, list[str]] = field(default_factory=dict)  # code -> ["a unos 500 m de Lago Ypacaraí"]
@@ -270,6 +357,13 @@ async def search(session: AsyncSession, maps: GoogleMapsClient, tenant_id: UUID,
     elif not page.matches and filters.cities and filters.neighborhoods:
         used = filters.model_copy(update={"cities": []})
         page, loose = await run(used)
+    if not page.matches and used.operation == "venta" and not used.stage:
+        # Nothing built matches a search to buy, but the same search en pozo may (an agency may only have buildings
+        # under construction): those are shown, said to be en pozo, instead of relaxing the type or the rooms.
+        en_pozo = used.model_copy(update={"operation": "inversion", "stage": "en_pozo"})
+        pozo_page, pozo_loose = await run(en_pozo)
+        if pozo_page.matches:
+            used, page, loose, outcome.only_en_pozo = en_pozo, pozo_page, pozo_loose, True
     places = [(p.match.name, p.is_area) for p in resolved]
     if not page.matches and has_location(filters) and has_extra_criteria(filters):
         # Nothing matches everything: what exists in the same area (still outside the zones and types the client
@@ -284,6 +378,9 @@ async def search(session: AsyncSession, maps: GoogleMapsClient, tenant_id: UUID,
         outcome.alternatives = [m.property for m in alternatives.matches]
         _keep_distances(outcome, alternatives.matches, places)
     outcome.found, outcome.total = [m.property for m in page.matches], page.total
+    outcome.options = len({p.project_id or p.id for p in outcome.found})
+    if page.total > len(page.matches):  # more than were kept: counted in the database
+        outcome.options = await count_options(session, tenant_id, used, resolved, lead_id, loose)
     _keep_distances(outcome, page.matches, places)
     if not page.matches and not outcome.alternatives:
         outcome.relaxed = await _relaxations(session, tenant_id, lead_id, used, resolved, loose)
@@ -454,7 +551,7 @@ async def returning_facts(session: AsyncSession, lead: Lead, now: datetime) -> d
         when = ("hoy" if days == 0 else "ayer" if days == 1 else
                 f"el {WEEKDAYS[last.weekday()]} {last:%d/%m}" if days < 7 else f"hace {days} días")
     seen = await session.execute(
-        select(Property.reference_code, Property.title, Property.status)
+        select(Property.reference_code, Property.title, Property.status, PropertyInterest.status)
         .join(PropertyInterest, PropertyInterest.property_id == Property.id)
         .where(PropertyInterest.lead_id == lead.id, PropertyInterest.status != "descartada")
         .order_by(PropertyInterest.updated_at.desc()).limit(3))
@@ -465,8 +562,9 @@ async def returning_facts(session: AsyncSession, lead: Lead, now: datetime) -> d
         .order_by(Visit.starts_at).limit(3))
     return {
         "ultima_vez": when,
-        "propiedades_vistas": [{"codigo": code, "titulo": title, "disponible": status == "disponible"}
-                               for code, title, status in seen],
+        # `mirada`: they opened it (details, photos, the website), not only saw it in a list of results.
+        "propiedades_vistas": [{"codigo": code, "titulo": title, "disponible": status == "disponible",
+                                "mirada": interest == "vista"} for code, title, status, interest in seen],
         "visitas_pendientes": [{"codigo": code, "titulo": title, "cuando": human(start.astimezone(now.tzinfo)),
                                 "confirmada": status == "confirmada"} for start, status, code, title in visits],
     }

@@ -21,6 +21,7 @@ from ..ai.providers import LLMError, LLMProvider
 from ..core.config import settings
 from ..core.language import pick, set_language, speaking
 from ..dialogue import replies
+from ..dialogue.cards import Card, headlines
 from ..dialogue.facts import active_criteria, filters_from_criteria, returning_facts, upcoming_days
 from ..dialogue.policy import DialogueManager, Outcome, Turn, listing_titles, listing_zones
 from ..dialogue.records import forget_saved_search, get_or_create_lead
@@ -84,6 +85,14 @@ class TurnResult:
     draft_offer: UUID | None = None  # brochure, step 2: read the whole project now (services/project_draft.py)
     ready_offer: UUID | None = None  # brochure, step 2: the project is complete: the advisor gets it now
     question_id: UUID | None = None  # a question for the advisor: she gets it on Telegram, to answer by replying
+    cards: list = field(default_factory=list)  # after the reply, one message each: a result's photos and card, a pin
+    closing: str = ""  # after the cards: the question that ends them
+
+    @property
+    def text(self) -> str:
+        """Everything the client reads this turn, in order."""
+        return "\n\n".join(part for part in (self.reply, *(card.text for card in self.cards if isinstance(card, Card)),
+                                                self.closing) if part)
 
 
 class ConversationService:
@@ -185,10 +194,15 @@ class ConversationService:
             await self.history.save_state(channel, conversation, state)
             return TurnResult("", lead.id, None, outcome.draft.kind)
         self.manager.open_chat(turn, outcome)
+        # Results end with their question: a note about them ("también hay 2 en pozo") goes before it, not before them.
+        note, outcome.draft.note = (outcome.draft.note, None) if outcome.cards else (None, outcome.draft.note)
         reply, written = await self.writer.write(outcome.draft, text, opening=state.bot_turns == 0)
+        answers = []
         for extra in outcome.extra:  # other requests of the same message, answered after the main one
             more, _ = await self.writer.write(extra, text, opening=False)
-            reply += "\n\n" + more
+            answers.append(more)
+        if not outcome.cards:
+            reply = "\n\n".join([reply, *answers])
         for draft in (outcome.draft, *outcome.extra):
             if draft.unanswered:  # the reply ends offering an agent: "sí" sends them the question
                 state.pending, state.open_question = "ofrecer_asesor", (state.current or "", draft.question or text)
@@ -196,8 +210,15 @@ class ConversationService:
             reply = pick(MUTED, MUTED_PT)
         if turn.asked == "dato_proyecto" and not answer and not draft_ready and not outcome.draft.kind.startswith("borrador"):
             reply += await self.manager.draft_reminder(turn) or ""  # they asked something else: the question again
-        if outcome.footer:
-            reply += "\n\n" + outcome.footer
+        # After results, the other answers come once the results are shown, before their question.
+        closing = "\n\n".join(part for part in (note, *(answers if outcome.cards else []), outcome.closing) if part)
+        if outcome.footer:  # the advisor's signature closes everything sent
+            if closing:
+                closing += "\n\n" + outcome.footer
+            else:
+                reply += "\n\n" + outcome.footer
+        # What the client read, as the history keeps it: each card by its first line (the AI rereads it).
+        said_back = "\n\n".join(part for part in (reply, headlines(outcome.cards), closing) if part)
 
         if answering:
             await outreach.record_answer(session, answering, outcome.draft.kind, now)
@@ -213,16 +234,16 @@ class ConversationService:
         signals = quality.signals_of(client_text=said, previous=previous, plan=outcome.draft.kind, intent=intent,
                                      written=written, unanswered=any(d.unanswered for d in (outcome.draft, *outcome.extra)),
                                      seconds=time.monotonic() - started)
-        quality.record(session, tenant.id, lead.id, channel, conversation, said, reply, intent, outcome.draft.kind,
+        quality.record(session, tenant.id, lead.id, channel, conversation, said, said_back, intent, outcome.draft.kind,
                        written, signals, time.monotonic() - started)
         await session.commit()
         await self.history.save_state(channel, conversation, state)
         # Off-topic turns are kept out of the history: they would be re-read on every later turn.
         if draft_ready:  # the bot writes on its own: no message of theirs to keep
-            await self.history.append(channel, conversation, {"role": "assistant", "content": reply})
+            await self.history.append(channel, conversation, {"role": "assistant", "content": said_back})
         elif not outcome.off_topic:
             await self.history.append(channel, conversation, {"role": "user", "content": text},
-                                      {"role": "assistant", "content": reply})
+                                      {"role": "assistant", "content": said_back})
         logger.info("turn %s/%s intent=%s plan=%s listings=%s written=%s%s", channel, conversation, intent,
                     outcome.draft.kind, outcome.draft.must_keep or "-", written,
                     f" signals={','.join(signals)}" if signals else "")
@@ -230,13 +251,14 @@ class ConversationService:
         return TurnResult(reply, lead.id, intent, outcome.draft.kind, outcome.photos,
                           outcome.visit.id if outcome.visit else None, notify, written,
                           outcome.offer.id if outcome.offer else None, outcome.card_photo, outcome.offer_update,
-                          outcome.draft_offer, outcome.ready_offer, outcome.question)
+                          outcome.draft_offer, outcome.ready_offer, outcome.question, outcome.cards, closing)
 
     async def _context(self, t: Turn) -> dict:
         """What the AI needs to understand references ("la primera", "el de las 10", "sí"). References only: no
         prices or availability, so there is nothing it could repeat as a fact."""
         state = t.state
-        visible = state.listed[:max(state.shown, 1)] if state.listed else []
+        view, shown = state.in_view()
+        visible = view[:max(shown, 1)] if view else []
         titles = await listing_titles(t.session, t.tenant.id, [*visible, *([state.current] if state.current else [])])
         context = {
             "fecha_hoy": f"{replies.WEEKDAY_NAMES[t.now.weekday()]} {t.now:%d/%m/%Y %H:%M}",
@@ -260,9 +282,17 @@ class ConversationService:
             context["busqueda_actual"] = state.filters.model_dump(exclude_defaults=True)
         if visible:
             places = await listing_zones(t.session, t.tenant.id, visible)
-            context["ultima_lista"] = [{"posicion": number, "codigo": code, "titulo": titles.get(code, ""),
-                                        "zona": places.get(code, "")}
-                                       for number, code in enumerate(visible, start=1)]
+            # A building of the results has no code of its own: the client picks it by its position or its name.
+            context["ultima_lista"] = [
+                {"posicion": number, "edificio": building.name, "tipologias": len(building.codes),
+                 "zona": places.get(code, "")} if (building := None if state.building else state.option(code)) else
+                {"posicion": number, "codigo": code, "titulo": titles.get(code, ""), "zona": places.get(code, "")}
+                for number, code in enumerate(visible, start=1)]
+        if state.building:
+            context["edificio_abierto"] = state.building_name
+            # Its typologies hide the other buildings of the results: "¿y el 47th?" names one, it is not a zone.
+            if others := [b.name for b in state.buildings if b.project != state.building]:
+                context["otros_edificios"] = others
         if state.current:
             context["propiedad_actual"] = {"codigo": state.current, "titulo": titles.get(state.current, "")}
         if state.offered_zones:

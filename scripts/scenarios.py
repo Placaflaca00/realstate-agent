@@ -278,7 +278,7 @@ SCENARIOS: dict[str, list[T]] = {
 
 
 def check(turn: T, result) -> list[str]:
-    found = set(CODE.findall(result.reply))
+    found = set(CODE.findall(result.text))  # the reply, each result's card and the question after them
     problems = []
     plans = {turn.plan} if isinstance(turn.plan, str) else turn.plan
     if plans and result.plan not in plans:
@@ -287,7 +287,7 @@ def check(turn: T, result) -> list[str]:
         problems.append(f"missing {sorted(missing)}")
     if extra := turn.lacks & found:
         problems.append(f"should not show {sorted(extra)}")
-    text = result.reply.lower()
+    text = result.text.lower()
     problems += [f"does not say {s!r}" for s in turn.says if s.lower() not in text]
     problems += [f"says {s!r}" for s in turn.not_says if s.lower() in text]
     if turn.photos_of and not any(turn.photos_of in url for url in result.photos):
@@ -309,7 +309,7 @@ async def run(service: ConversationService, name: str, turns: list[T], number: i
                 mark = "✗" if problems else "✓"
                 log.append(f"  {mark} {turn.text!r} -> {result.intent}/{result.plan}" + (f"  ({'; '.join(problems)})" if problems else ""))
                 if verbose or problems:
-                    log.append("      " + result.reply.replace("\n", "\n      "))
+                    log.append("      " + result.text.replace("\n", "\n      "))
                 failures += [f"turn {index}: {p}" for p in problems]
         finally:
             await forget(session, user)

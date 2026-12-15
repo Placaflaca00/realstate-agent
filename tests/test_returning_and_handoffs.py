@@ -29,10 +29,13 @@ async def test_client_back_after_a_pause_is_welcomed_with_facts_from_the_databas
     result = await talk(service, session, tenant, "hola!")
 
     assert result.plan == "bienvenida_de_nuevo" and len(llm.calls) == 1  # a greeting needs no AI
-    assert result.reply.startswith("¡Hola de nuevo, Ana! La última vez (el ")
-    assert "Casa con vista al lago (DEMO-001) ya no está disponible." in result.reply  # status read now, not remembered
+    assert result.text.startswith("¡Hola de nuevo, Ana! 😊 ¡Qué alegría leerte otra vez!")
+    assert "Casa con vista al lago (DEMO-001) ya no está disponible." in result.text  # status read now, not remembered
+    assert "te quedaste viendo" not in result.text  # a sold one is not offered to continue with
+    assert result.text.endswith("Acá tenés todo el catálogo, por si querés mirar: https://catalogo.test/\n\n"
+                                "Cecilia está para ayudarte en lo que necesites ✨")
     assert await service.history.get("telegram", "555") == [{"role": "user", "content": "hola!"},
-                                                            {"role": "assistant", "content": result.reply}]
+                                                            {"role": "assistant", "content": result.text}]
 
 
 async def test_client_back_with_a_request_gets_it_answered_with_a_short_welcome(session, tenant, maps, redis):
@@ -46,7 +49,70 @@ async def test_client_back_with_a_request_gets_it_answered_with_a_short_welcome(
 
     result = await talk(service, session, tenant, "¿qué tenés en Asunción?")
 
-    assert result.reply.startswith("¡Hola de nuevo, Ana! Encontré 1 opción") and "DEMO-003" in result.reply
+    assert result.text.startswith("¡Hola de nuevo, Ana! 😊 ¡Qué alegría leerte otra vez! Encontré 1 opción")
+    assert "DEMO-003" in result.text
+
+
+async def test_client_back_after_weeks_is_offered_the_listing_they_opened_the_catalog_and_the_advisor(
+        session, tenant, maps, redis):
+    await seed(session, tenant)
+    llm = ScriptedLLM({"intent": "ver_propiedad", "codigo": "DEMO-001"})
+    service = make_service(llm, maps, redis)
+    await talk(service, session, tenant, "me gustó la DEMO-001, contame")
+    lead = await session.scalar(select(Lead))
+    lead.last_contact_at = datetime.now(UTC) - timedelta(days=18)
+    await session.commit()
+
+    back = await talk(service, session, tenant, "Hola")
+    catalog = await talk(service, session, tenant, "Quiero ver el catálogo")
+
+    assert back.plan == "bienvenida_de_nuevo" and len(llm.calls) == 1  # both read by code: no AI
+    assert back.text == (
+        "¡Hola de nuevo, Ana! 😊 ¡Qué alegría leerte otra vez!\n\n"
+        "La última vez (hace 18 días) te quedaste viendo **Casa con vista al lago** (DEMO-001). ¿Querés que sigamos con "
+        "esa?\n\nSi preferís ver otra cosa, acá tenés todo el catálogo: https://catalogo.test/\n\n"
+        "Cecilia está para ayudarte en lo que necesites ✨")
+    assert catalog.text.startswith("Acá tenés todo el catálogo: https://catalogo.test/ ✨")
+
+
+async def test_a_listing_only_shown_in_a_list_is_not_where_they_left_off(session, tenant, maps, redis):
+    await seed(session, tenant)
+    llm = ScriptedLLM({"intent": "buscar", "filtros": {"cities": ["San Bernardino"]}})
+    service = make_service(llm, maps, redis)
+    await talk(service, session, tenant, "casas en San Bernardino")
+    lead = await session.scalar(select(Lead))
+    lead.last_contact_at = datetime.now(UTC) - timedelta(days=15)
+    await session.commit()
+
+    back = await talk(service, session, tenant, "buenas")
+
+    assert "te quedaste viendo" not in back.text  # they never opened one: their search instead
+    assert "La última vez (hace 15 días) buscabas propiedades en San Bernardino. ¿Seguimos con eso?" in back.text
+
+
+async def test_a_known_client_who_starts_a_chat_with_hello_gets_the_advisors_whole_welcome(session, tenant, maps, redis):
+    lead = Lead(tenant_id=tenant.id, telegram_user_id="555", name="Ana", source_channel="telegram",
+                last_contact_at=datetime.now(UTC) - timedelta(hours=1))  # no chat going on (its state is gone)
+    session.add(lead)
+    await session.commit()
+    service = make_service(ScriptedLLM(), maps, redis)
+
+    result = await talk(service, session, tenant, "hola")
+
+    assert result.text == (
+        "¡Hola, Ana! Gracias por contactarme ✨ Va a ser un gusto ayudarte en tu consulta inmobiliaria.\n\n"
+        "Si buscás una propiedad, contame qué tenés en mente (zona, presupuesto, para vivir o para invertir) y te muestro "
+        "opciones. Si te gustaría vender la tuya, mandame toda la info y en breve te respondo.\n\n"
+        "María Cecilia Calcena\nReal Estate Advisor\n🏠 Todas las propiedades: https://catalogo.test/")
+
+
+async def test_a_new_client_who_asks_for_the_catalog_gets_it_once(session, tenant, maps, redis):
+    service = make_service(ScriptedLLM(), maps, redis)
+
+    result = await talk(service, session, tenant, "hola, mostrame el catálogo")
+
+    assert result.text.count("https://catalogo.test/") == 1  # the signature does not repeat it
+    assert result.text.startswith("¡Hola, Ana! Gracias por contactarme ✨ Acá tenés todo el catálogo")
 
 
 async def test_client_back_after_a_short_pause_continues_the_same_chat(session, tenant, maps, redis):
@@ -75,9 +141,9 @@ async def test_after_two_empty_searches_the_bot_offers_an_agent_and_a_yes_opens_
     second = await talk(service, session, tenant, "y alguna estancia en Pilar más barata?")
     accepted = await talk(service, session, tenant, "sí, dale")
 
-    assert replies.OFFER_AGENT not in first.reply and second.reply.endswith(replies.OFFER_AGENT)
+    assert replies.OFFER_AGENT not in first.text and second.text.endswith(replies.OFFER_AGENT)
     assert len(llm.calls) == 2  # the "sí" did not need the AI
-    assert accepted.reply == replies.AGENT_COMING
+    assert accepted.text == replies.AGENT_COMING
     handoff = await session.get(Handoff, accepted.handoff_id)
     assert (handoff.reason, handoff.status) == ("sin_resultados", "open") and "estancias" in handoff.summary
 
@@ -90,7 +156,7 @@ async def test_no_to_the_agent_offer_keeps_searching(session, tenant, maps, redi
 
     declined = await talk(service, session, tenant, "no gracias")
 
-    assert declined.reply == replies.KEEP_SEARCHING and not list(await session.scalars(select(Handoff)))
+    assert declined.text == replies.KEEP_SEARCHING and not list(await session.scalars(select(Handoff)))
 
 
 async def test_a_search_with_results_resets_the_count(session, tenant, maps, redis):
@@ -99,7 +165,7 @@ async def test_a_search_with_results_resets_the_count(session, tenant, maps, red
     llm = ScriptedLLM(SEARCH_NOTHING, found, SEARCH_NOTHING)
     service = make_service(llm, maps, redis)
 
-    answers = [(await talk(service, session, tenant, text)).reply
+    answers = [(await talk(service, session, tenant, text)).text
                for text in ("estancia en Pilar", "cualquier cosa en Asunción", "estancia")]
 
     assert not any(replies.OFFER_AGENT in answer for answer in answers)
@@ -113,7 +179,7 @@ async def test_asking_for_a_person_notifies_the_agent_once(session, tenant, maps
     again = await talk(service, session, tenant, "hola? una persona por favor")
 
     assert first.handoff_id is not None and again.handoff_id is None
-    assert again.reply == replies.AGENT_ALREADY
+    assert again.text == replies.AGENT_ALREADY
 
 
 # ---------- Agent buttons ----------

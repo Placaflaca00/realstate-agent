@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import asdict, dataclass
 
@@ -7,6 +8,7 @@ from .formatting import plain, telegram_html
 
 API_URL = "https://api.telegram.org"
 MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+MAX_RETRY_WAIT = 10  # seconds: "too many requests" asking to wait longer than this fails instead
 
 
 class TelegramError(Exception):
@@ -100,6 +102,12 @@ def parse_update(update: dict) -> TelegramMessage | None:
 PHOTO_ID = "photo:"  # a photo's file id kept with a document's (a price list sent as a photo): sent on as a photo
 
 
+def file_ids(sent) -> list[str]:
+    """The file id of each photo in what Telegram returned (a message, or an album's messages)."""
+    messages = sent if isinstance(sent, list) else [sent]
+    return [m["photo"][-1]["file_id"] for m in messages if isinstance(m, dict) and m.get("photo")]
+
+
 class TelegramClient:
     def __init__(self, token: str, http: httpx.AsyncClient | None = None, base_url: str = API_URL):
         if not token:
@@ -108,13 +116,18 @@ class TelegramClient:
         self.files = f"{base_url}/file/bot{token}"
         self.http = http or httpx.AsyncClient(timeout=httpx.Timeout(10, read=40))
 
-    async def _call(self, method: str, files: dict | None = None, **params) -> dict | list | bool:
+    async def _call(self, method: str, files: dict | None = None, _again: bool = True, **params) -> dict | list | bool:
         if files:
             data = {key: json.dumps(value) if isinstance(value, list | dict) else str(value) for key, value in params.items()}
             response = await self.http.post(f"{self.base}/{method}", data=data, files=files)
         else:
             response = await self.http.post(f"{self.base}/{method}", json=params)
         body = response.json()
+        wait = (body.get("parameters") or {}).get("retry_after", 0)
+        if body.get("error_code") == 429 and _again and wait <= MAX_RETRY_WAIT:
+            # Several messages in a row (a page of results): Telegram asks to slow down, once.
+            await asyncio.sleep(wait)
+            return await self._call(method, files, False, **params)
         if not body.get("ok"):
             raise TelegramError(f"{method} failed: {body.get('error_code')} {body.get('description')}")
         return body["result"]
@@ -167,23 +180,41 @@ class TelegramClient:
     async def send_typing(self, chat_id: str) -> None:
         await self._call("sendChatAction", chat_id=chat_id, action="typing")
 
-    async def send_photos(self, chat_id: str, photos: list[tuple[str, bytes]], caption: str | None = None) -> None:
-        """Uploads 1-10 photos (filename, bytes); several are sent as one album."""
+    async def send_photos(self, chat_id: str, photos: list[tuple[str, bytes | str]], caption: str | None = None
+                          ) -> list[str]:
+        """1-10 photos, each (filename, bytes) to upload or (filename, file id) one Telegram already has; several go as
+        one album, with `caption` under them. Returns the file id of each photo sent, to send it again without
+        uploading it."""
         photos = photos[:10]
         if not photos:
-            return
+            return []
+        files = {f"p{i}": (name, content) for i, (name, content) in enumerate(photos) if isinstance(content, bytes)}
         if len(photos) == 1:
             name, content = photos[0]
+            upload, params = ({"photo": (name, content)}, {}) if files else (None, {"photo": content})
             if caption:
-                await self._rich("sendPhoto", "caption", caption, 1024, files={"photo": (name, content)}, chat_id=chat_id)
+                sent = await self._rich("sendPhoto", "caption", caption, 1024, files=upload, chat_id=chat_id, **params)
             else:
-                await self._call("sendPhoto", files={"photo": (name, content)}, chat_id=chat_id)
-            return
-        media = [{"type": "photo", "media": f"attach://p{i}"} for i in range(len(photos))]
+                sent = await self._call("sendPhoto", files=upload, chat_id=chat_id, **params)
+            return file_ids(sent)
+        media = [{"type": "photo", "media": content if isinstance(content, str) else f"attach://p{i}"}
+                 for i, (_, content) in enumerate(photos)]
         if caption:
             media[0]["caption"], media[0]["parse_mode"] = telegram_html(caption)[:1024], "HTML"
-        files = {f"p{i}": (name, content) for i, (name, content) in enumerate(photos)}
-        await self._call("sendMediaGroup", files=files, chat_id=chat_id, media=media)
+        try:
+            sent = await self._call("sendMediaGroup", files=files or None, chat_id=chat_id, media=media)
+        except TelegramError as error:
+            if not caption or "parse" not in str(error).lower():
+                raise
+            media[0]["caption"] = plain(caption)[:1024]
+            del media[0]["parse_mode"]
+            sent = await self._call("sendMediaGroup", files=files or None, chat_id=chat_id, media=media)
+        return file_ids(sent)
+
+    async def send_venue(self, chat_id: str, latitude: float, longitude: float, title: str, address: str) -> dict:
+        """A map pin with its name and address under it."""
+        return await self._call("sendVenue", chat_id=chat_id, latitude=latitude, longitude=longitude, title=title[:256],
+                                address=address[:256])
 
     async def send_document(self, chat_id: str, file_id: str, caption: str | None = None) -> dict:
         """A file Telegram already has (one a client sent), sent on by its id: nothing is downloaded or uploaded, so

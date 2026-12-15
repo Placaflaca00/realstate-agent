@@ -76,12 +76,31 @@ h3 { margin: 22px 0 4px; }
 #editor-map { height: 340px; border-radius: var(--radius); border: 1px solid var(--line); }
 .geo-results { display: grid; gap: 4px; margin-bottom: 8px; }
 
-.photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; margin: 10px 0; }
+.photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin: 10px 0;
+  align-items: start; }
 .photo { position: relative; margin: 0; border-radius: 8px; overflow: hidden; border: 2px solid var(--line); background: #fff; }
 .photo.cover { border-color: var(--accent); }
 .photo img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; display: block; }
-.photo .photo-actions { display: flex; gap: 4px; padding: 4px; background: #fff; }
+.photo .photo-actions { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; background: #fff; }
 .photo .photo-actions .btn { flex: 1; padding: 2px 4px; font-size: .75rem; }
+.photo-block { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 12px; }
+.photo-block h4 { margin: 4px 0; }
+.photo-set { margin: 10px 0 0; font-size: .8rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+.photo .star { position: absolute; top: 4px; right: 4px; border: 0; border-radius: 99px; background: rgba(255,255,255,.85);
+  font-size: 1rem; line-height: 1; padding: 4px 5px; cursor: pointer; filter: grayscale(1); opacity: .55; }
+.photo .star.on { filter: none; opacity: 1; }
+.photo .star.auto { filter: none; opacity: .45; }
+.photo .cover-tag, .photo .hidden-tag { position: absolute; top: 6px; left: 6px; font-size: .7rem; padding: 1px 6px;
+  border-radius: 99px; background: var(--accent); color: #fff; }
+.photo .hidden-tag { background: #475467; }
+.photo.hidden-photo img { opacity: .35; }
+.photo-tags { padding: 2px 6px; font-size: .75rem; }
+.photo-tags summary { cursor: pointer; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.photo-tags .check { display: flex; gap: 4px; align-items: center; margin: 2px 0; }
+.photo-move { width: calc(100% - 8px); margin: 0 4px 4px; font-size: .75rem; }
+.photo-problems { margin: 6px 0; padding: 8px 12px 8px 28px; background: #fff4e5; border: 1px solid #f5c27a;
+  border-radius: 8px; font-size: .85rem; }
+.photo-foot { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
 .upload { display: inline-block; }
 
 .buyer-options { display: grid; gap: 6px; margin-top: 10px; max-height: 50vh; overflow-y: auto; }

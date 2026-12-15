@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..ai.embeddings import Embedder
 from ..ai.vision import PhotoDescriber
 from ..models import ListingEmbedding, Property, PropertyMedia
+from .photo_sets import listing_photos, of_tenant, seed_sets
 from .photos import local_file
 from .usage import Backoff
 
@@ -111,13 +112,8 @@ async def sync_listings(session: AsyncSession, embedder: Embedder, tenant_id: UU
     Cheap when nothing changed: texts are compared by hash, and only changed pieces are sent to the embedder."""
     await ensure_index(session, embedder)
     props = list(await session.scalars(select(Property).where(Property.tenant_id == tenant_id)))
-    described = await session.scalars(
-        select(PropertyMedia).join(Property, Property.id == PropertyMedia.property_id)
-        .where(Property.tenant_id == tenant_id, PropertyMedia.kind == "photo", PropertyMedia.description.is_not(None))
-        .order_by(PropertyMedia.sort_order))
-    photos: dict[UUID, list[PropertyMedia]] = {}
-    for photo in described:
-        photos.setdefault(photo.property_id, []).append(photo)
+    # Its building's photos too (services/photo_sets.py): each typology has its own pieces of them.
+    photos = await listing_photos(session, [p.id for p in props], described=True)
     embedded = 0
     for prop in props:
         embedded += await sync_listing(session, embedder, prop, photos.get(prop.id, []))
@@ -134,8 +130,8 @@ async def describe_photos(session: AsyncSession, describer: PhotoDescriber, tena
     now = datetime.now(UTC)
     skip = backoff.waiting(now) if backoff else set()
     pending = await session.scalars(
-        select(PropertyMedia).join(Property, Property.id == PropertyMedia.property_id)
-        .where(Property.tenant_id == tenant_id, PropertyMedia.kind == "photo", PropertyMedia.description.is_(None))
+        of_tenant(tenant_id).where(PropertyMedia.kind == "photo", PropertyMedia.description.is_(None),
+                                   PropertyMedia.hidden.is_(False))
         .where(PropertyMedia.id.not_in(skip) if skip else True)
         .order_by(PropertyMedia.created_at).limit(limit))
     done = 0
@@ -149,6 +145,8 @@ async def describe_photos(session: AsyncSession, describer: PhotoDescriber, tena
                 backoff.failed(photo.id, now)
             continue
         photo.description, photo.description_model = described.text(), describer.model
+        if not photo.tags:  # its sets (fachada, piscina…), until the advisor corrects them in the panel
+            photo.tags = seed_sets(photo.description)
         await session.commit()
         done += 1
     return done

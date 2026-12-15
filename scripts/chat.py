@@ -13,6 +13,7 @@ from app.ai.providers import build_llm_provider
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.redis import create_redis
+from app.dialogue.facts import Pin
 from app.models import Tenant
 from app.services.conversation import ConversationService
 from app.services.google_calendar import GoogleCalendarClient
@@ -43,6 +44,13 @@ async def main(turns: list[str]) -> None:
                                           from_listing=from_listing if number == 1 else None)
             action = f"{result.intent or '-'} -> {result.plan} · {result.written}"
             print(f"\nCliente: {text}\nBot [{action}]: {result.reply}", flush=True)
+            for card in result.cards:  # one message each (dialogue/cards.py)
+                if isinstance(card, Pin):
+                    print(f"Bot envía el mapa: {card.name}, {card.address} ({card.latitude}, {card.longitude})")
+                else:
+                    print(f"Bot envía [{', '.join(card.photos) or 'sin fotos'}]:\n{card.text}")
+            if result.closing:
+                print(f"Bot: {result.closing}", flush=True)
             if result.photos:
                 print(f"Bot envía fotos: {', '.join(result.photos)}", flush=True)
             await asyncio.sleep(float(os.environ.get("CHAT_PAUSE", "0")))  # seconds between turns, like a person typing

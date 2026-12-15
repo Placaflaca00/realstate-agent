@@ -52,6 +52,7 @@ from . import crowd as crowd_module
 from .crowd import Crowd, CrowdScore
 from .listing_images import look_fit, photo_vectors, style_fit
 from .listing_vectors import digest, ensure_index
+from .photo_sets import of_listing
 from .property_search import filter_conditions, in_currency, zone_matches
 from .ranker import Loaded
 from .ranker import serving as ranker_serving
@@ -343,8 +344,10 @@ async def look_notes(session: AsyncSession, images: ImageEmbedder, taste: Taste)
 
 
 async def photo_counts(session: AsyncSession, property_ids: list[UUID]) -> dict[UUID, int]:
-    rows = await session.execute(select(PropertyMedia.property_id, func.count()).where(
-        PropertyMedia.property_id.in_(property_ids), PropertyMedia.kind == "photo").group_by(PropertyMedia.property_id))
+    rows = await session.execute(select(Property.id, func.count()).select_from(Property)
+                                 .join(PropertyMedia, of_listing())
+                                 .where(Property.id.in_(property_ids), PropertyMedia.kind == "photo",
+                                        PropertyMedia.hidden.is_(False)).group_by(Property.id))
     return dict(rows.all())
 
 

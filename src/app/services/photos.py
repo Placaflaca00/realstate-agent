@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Property, PropertyMedia
+from .photo_sets import listing_photos, of_listing
 
 logger = logging.getLogger(__name__)
 
@@ -274,12 +275,13 @@ async def register_local_photos(session: AsyncSession, tenant_id, photos_dir: Pa
 
 
 async def indexed_photos(session: AsyncSession, tenant_id) -> list[tuple[str, str]]:
-    """(code, url) of every photo the bot should recognize: only listings it can offer."""
+    """(code, url) of every photo the bot should recognize: only listings it can offer. A building's photo is each of
+    its typologies' (the bot then asks which one)."""
     rows = await session.execute(select(Property.reference_code, PropertyMedia.url)
-                                 .join(PropertyMedia, PropertyMedia.property_id == Property.id)
+                                 .select_from(Property).join(PropertyMedia, of_listing())
                                  .where(Property.tenant_id == tenant_id, Property.status == "disponible",
-                                        PropertyMedia.kind == "photo")
-                                 .order_by(PropertyMedia.url))
+                                        PropertyMedia.kind == "photo", PropertyMedia.hidden.is_(False))
+                                 .order_by(PropertyMedia.url, Property.reference_code))
     return [(code, url) for code, url in rows]
 
 
@@ -314,7 +316,6 @@ def cached_features(path: Path, cache_dir: Path = FEATURE_CACHE_DIR) -> PhotoFea
 
 
 async def listing_photo_urls(session: AsyncSession, property_id, limit: int = 5) -> list[str]:
-    rows = await session.scalars(select(PropertyMedia.url).where(PropertyMedia.property_id == property_id,
-                                                                 PropertyMedia.kind == "photo")
-                                 .order_by(PropertyMedia.is_cover.desc(), PropertyMedia.sort_order).limit(limit))
-    return list(rows)
+    """A listing's photos to send, its building's included (services/photo_sets.py: the building's cover first)."""
+    photos = (await listing_photos(session, [property_id])).get(property_id, [])
+    return [m.url for m in photos[:limit]]

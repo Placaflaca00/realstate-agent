@@ -103,6 +103,7 @@ async function loadProperties() {
           · ${esc(p.city)}${p.neighborhood ? ", " + esc(p.neighborhood) : ""}
           ${p.stage === "en_pozo" ? ` · <strong>En pozo</strong>${p.delivery_date ? `, entrega ${esc(p.delivery_date.slice(5, 7))}/${esc(p.delivery_date.slice(0, 4))}` : ""}` : ""}
           ${p.has_location ? "" : ` · <span class="warn">sin ubicación en el mapa</span>`}
+          ${p.photos_reviewed === false ? ` · <span class="warn">fotos sin revisar</span>` : ""}
           ${p.buyer ? ` · Cliente: <strong>${esc(p.buyer.name || p.buyer.phone || "sin nombre")}</strong>` : ""}</p>
         <div class="actions">
           <button class="btn small" data-act="edit">Editar</button>
@@ -238,7 +239,7 @@ function openEditor(property, preset = {}) {
     form.elements.stage.value = property.stage || "terminada";
     form.elements.delivery_month.value = (property.delivery_date || "").slice(0, 7);
     form.elements.show_exact_address.checked = property.show_exact_address;
-    renderPhotos(property.photos);
+    run(loadPhotoSections);
   } else if (preset.project_id) {
     form.elements.stage.value = "en_pozo";  // projects sold by units are sold before they are built
     form.elements.property_type.value = "departamento";
@@ -302,49 +303,124 @@ async function save(event) {
     $("editor-title").textContent = `Editar ${editing.code}`;
     $("publish-wrap").hidden = true;
     $("photo-section").hidden = false;
-    renderPhotos([]);
+    await loadPhotoSections();
   }
   renderUnits();
   await loadProperties();
 }
 
-function renderPhotos(photos) {
-  const grid = $("photo-grid");
-  grid.innerHTML = photos.length ? photos.map((p) => `
-    <figure class="photo ${p.is_cover ? "cover" : ""}" data-id="${esc(p.id)}">
-      <img src="${esc(p.url)}" alt="">
+// ---------- Photos: the building's and each typology's, by set (services/photo_sets.py) ----------
+let photoData = null;  // the sections of the listing being edited
+
+async function loadPhotoSections() {
+  if (!editing) return;
+  photoData = await api(`/properties/${editing.id}/photo-sections`);
+  renderPhotoSections();
+}
+
+function renderPhotoSections() {
+  const d = photoData;
+  const sets = Object.fromEntries(d.sets.map((s) => [s.key, s.name]));
+  const review = $("photo-review");
+  review.className = `pill ${d.reviewed ? "ok" : "warn"}`;
+  review.textContent = d.reviewed ? "✓ Revisadas" : "Sin revisar";
+  const problems = $("photo-problems");
+  problems.hidden = !d.problems.length;
+  problems.innerHTML = d.problems.map((p) => `<li>⚠️ ${esc(p)}</li>`).join("");
+  const moves = d.project_id ? d.sections : [];
+  $("photo-sections").innerHTML = d.sections.map((section) => {
+    const groups = {};
+    for (const photo of section.photos) (groups[photo.tags[0] || ""] ||= []).push(photo);
+    const order = [...d.sets.map((s) => s.key), ""].filter((key) => groups[key]);
+    return `
+      <div class="photo-block" data-section="${esc(section.key)}">
+        <h4>${esc(section.title)}${section.code ? ` <span class="hint">${esc(section.code)}</span>` : ""}
+          ${section.building ? `<span class="hint">· lo muestran todas las tipologías</span>` : ""}</h4>
+        ${section.photos.length ? order.map((key) => `
+          <p class="photo-set">${esc(sets[key] || "Sin conjunto todavía")} <span class="hint">${groups[key].length}</span></p>
+          <div class="photos">${groups[key].map((photo) => photoCard(photo, section, d, moves)).join("")}</div>`).join("")
+          : `<p class="hint">Todavía no tiene fotos.</p>`}
+        <label class="btn small upload">Subir ${section.building ? "al edificio" : "fotos"}
+          <input type="file" accept="image/*" multiple hidden data-upload="${esc(section.key)}"></label>
+      </div>`;
+  }).join("");
+}
+
+function photoCard(photo, section, d, moves) {
+  const star = photo.featured ? "on" : photo.main ? "auto" : "";
+  const starTitle = photo.featured ? "Principal (tocá para sacarla)"
+    : photo.main ? "La usa el bot porque no elegiste ninguna: tocá para elegirla" : "Hacerla principal";
+  const names = photo.tags.map((t) => d.sets.find((s) => s.key === t)?.name || t);
+  return `
+    <figure class="photo ${photo.is_cover ? "cover" : ""} ${photo.hidden ? "hidden-photo" : ""}" data-id="${esc(photo.id)}">
+      <img src="${esc(photo.url)}" alt="" title="${esc(photo.what)}">
+      <button type="button" class="star ${star}" data-act="star" title="${esc(starTitle)}">⭐</button>
+      ${photo.is_cover ? `<span class="cover-tag">Portada</span>` : ""}
+      ${photo.hidden ? `<span class="hidden-tag">Oculta</span>` : ""}
+      <details class="photo-tags">
+        <summary>${names.length ? esc(names.join(", ")) : "Elegir conjunto"}</summary>
+        ${d.sets.map((s) => `<label class="check"><input type="checkbox" value="${esc(s.key)}"
+          ${photo.tags.includes(s.key) ? "checked" : ""}> ${esc(s.name)}</label>`).join("")}
+      </details>
       <div class="photo-actions">
-        ${p.is_cover ? `<span class="btn small">Portada</span>` : `<button type="button" class="btn small" data-act="cover">Portada</button>`}
+        ${photo.is_cover || photo.hidden ? "" : `<button type="button" class="btn small" data-act="cover">Portada</button>`}
+        <button type="button" class="btn small" data-act="hide">${photo.hidden ? "Mostrar" : "Ocultar"}</button>
         <button type="button" class="btn small danger" data-act="delete">Quitar</button>
       </div>
-    </figure>`).join("") : `<p class="hint">Todavía no tiene fotos.</p>`;
-  grid.querySelectorAll(".photo button").forEach((b) => b.addEventListener("click", () => run(async () => {
-    const id = b.closest(".photo").dataset.id;
-    if (b.dataset.act === "cover") await api(`/photos/${id}/cover`, { method: "POST" });
-    else await api(`/photos/${id}`, { method: "DELETE" });
-    await refreshEditor();
-  })));
+      ${moves.length > 1 ? `<select class="photo-move" data-act="move" aria-label="Mover a">
+        <option value="">Mover a…</option>
+        ${moves.filter((m) => m.key !== section.key).map((m) => `<option value="${esc(m.key)}">${esc(m.title)}</option>`).join("")}
+      </select>` : ""}
+    </figure>`;
+}
+
+async function onPhotoClick(event) {
+  const button = event.target.closest("button[data-act]");
+  if (!button) return;
+  const photo = photoData.sections.flatMap((s) => s.photos).find((p) => p.id === button.closest(".photo").dataset.id);
+  const act = button.dataset.act;
+  if (act === "star") await api(`/photos/${photo.id}`, { method: "PATCH", json: { featured: !photo.featured } });
+  else if (act === "cover") await api(`/photos/${photo.id}/cover`, { method: "POST" });
+  else if (act === "hide") await api(`/photos/${photo.id}`, { method: "PATCH", json: { hidden: !photo.hidden } });
+  else if (act === "delete") await api(`/photos/${photo.id}`, { method: "DELETE" });
+  await refreshEditor();
+}
+
+async function onPhotoChange(event) {
+  const target = event.target;
+  if (target.matches("input[data-upload]")) return upload(target);
+  const card = target.closest(".photo");
+  if (!card) return;
+  if (target.matches("select[data-act=move]") && target.value) {
+    await api(`/photos/${card.dataset.id}`, { method: "PATCH", json: { section: target.value } });
+  } else if (target.matches(".photo-tags input")) {
+    const tags = [...card.querySelectorAll(".photo-tags input:checked")].map((input) => input.value);
+    await api(`/photos/${card.dataset.id}`, { method: "PATCH", json: { tags } });
+  } else return;
+  await refreshEditor();
 }
 
 async function refreshEditor() {
   editing = await api(`/properties/${editing.id}`);
-  renderPhotos(editing.photos);
+  await loadPhotoSections();
   await loadProperties();
 }
 
-async function upload() {
-  const files = [...$("photo-input").files];
+async function upload(input) {
+  const files = [...input.files];
   if (!files.length || !editing) return;
+  const path = input.dataset.upload === "edificio" ? `/projects/${photoData.project_id}/photos`
+    : `/properties/${input.dataset.upload}/photos`;
   const status = $("upload-status");
   for (let i = 0; i < files.length; i += 5) {   // small batches keep each request light
     status.textContent = `Subiendo ${Math.min(i + 5, files.length)} de ${files.length}…`;
     const body = new FormData();
     files.slice(i, i + 5).forEach((file) => body.append("files", file));
-    const result = await api(`/properties/${editing.id}/photos`, { method: "POST", body });
+    const result = await api(path, { method: "POST", body });
     if (result.rejected.length) notify(`No se pudieron leer: ${result.rejected.join(", ")}`, true);
   }
   status.textContent = "";
-  $("photo-input").value = "";
+  input.value = "";
   await refreshEditor();
 }
 
@@ -1305,7 +1381,14 @@ $("property-form").elements.stage.addEventListener("change", updateStage);
 $("geocode-btn").addEventListener("click", () => run(geocode));
 $("geocode-q").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); run(geocode); } });
 $("clear-pin").addEventListener("click", clearPin);
-$("photo-input").addEventListener("change", () => run(upload));
+$("photo-sections").addEventListener("click", (event) => run(() => onPhotoClick(event)));
+$("photo-sections").addEventListener("change", (event) => run(() => onPhotoChange(event)));
+$("photo-reviewed").addEventListener("click", () => run(async () => {
+  photoData = await api(`/properties/${editing.id}/photos/reviewed`, { method: "POST" });
+  renderPhotoSections();
+  notify("Listo: quedaron revisadas.");
+  await loadProperties();
+}));
 $("property-form").elements.project_id.addEventListener("change", renderUnits);
 $("unit-filter").addEventListener("change", renderUnits);
 $("add-unit").addEventListener("click", () => openUnit(null));

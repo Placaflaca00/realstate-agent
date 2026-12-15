@@ -25,7 +25,7 @@ from price_lists import READERS
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.models import Tenant
-from app.services.project_import import load, photo_list  # noqa: F401  (photo_list: used by the tests)
+from app.services.project_import import load
 
 
 def read_units(spec: dict, root: Path) -> list[dict]:

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Panel de la inmobiliaria</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
-  <link rel="stylesheet" href="/admin/admin.css?v=15">
+  <link rel="stylesheet" href="/admin/admin.css?v=17">
 </head>
 <body>
   <header class="bar">
@@ -752,11 +752,17 @@
       </div>
 
       <section id="photo-section" hidden>
-        <h3>Fotos</h3>
-        <p class="hint">La primera es la portada. El bot reconoce estas fotos si un cliente las manda.</p>
-        <div id="photo-grid" class="photos"></div>
-        <label class="btn upload">Subir fotos <input type="file" id="photo-input" accept="image/*" multiple hidden></label>
-        <span class="hint" id="upload-status"></span>
+        <h3>Fotos <span class="pill" id="photo-review"></span></h3>
+        <p class="hint">Cada foto está en su <strong>conjunto</strong> (fachada, piscina, plano…): con eso el bot sabe
+          qué mandar cuando piden «fotos de la piscina». Las ⭐ son las 3 que van con un resultado; si no elegís
+          ninguna, van la portada y las mejores por conjunto (⭐ clarita). Las del <strong>edificio</strong> las muestran
+          todas sus tipologías. Una foto oculta no la ve ningún cliente.</p>
+        <ul class="photo-problems" id="photo-problems" hidden></ul>
+        <div id="photo-sections"></div>
+        <div class="photo-foot">
+          <button type="button" class="btn" id="photo-reviewed">Ya las revisé</button>
+          <span class="hint" id="upload-status"></span>
+        </div>
       </section>
 
       <section id="listing-matches" hidden>
@@ -951,6 +957,6 @@
   </dialog>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-  <script src="/admin/admin.js?v=23"></script>
+  <script src="/admin/admin.js?v=24"></script>
 </body>
 </html>

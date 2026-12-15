@@ -1,10 +1,12 @@
-"""Wipe all conversation/test data so the demo starts clean. Keeps the agency, the agent and the listings.
+"""Wipe all conversation/test data so the demo starts clean. Keeps the agency, the agent, the listings (with their
+photos and vectors), the outreach rules and the answers the advisor chose to keep.
 
     PYTHONPATH=src:scripts uv run python scripts/reset_demo.py --yes
 
-Deletes: visits (and the calendar events the bot created for them), handoffs, leads and everything hanging off them,
-messages, and the bot's conversation state in Redis. Your own calendar events are never touched: only event ids
-stored on visits are deleted."""
+Deletes: visits (and the calendar events the bot created for them), handoffs, questions to the advisor, owners' offers,
+leads and everything hanging off them, messages and chats, the recommender's matches, messages and log, the AI costs,
+and the bot's conversation state in Redis. Your own calendar events are never touched: only event ids stored on visits
+are deleted. Make a backup first: scripts/backup_data.sh <name>."""
 import asyncio
 import sys
 
@@ -14,26 +16,38 @@ from app.core.db import SessionLocal
 from app.core.redis import create_redis
 from app.models import (
     Agent,
+    AgentQuestion,
+    AiUsage,
     ChannelStatusEvent,
+    ConversationTurn,
     Handoff,
     IdempotencyKey,
     InboundMessage,
+    JudgeBatch,
     Lead,
     LeadNote,
+    LeadNoteEmbedding,
     LeadProfile,
     LeadSearchCriteria,
     LeadSignal,
+    ListingMatchState,
+    Match,
     Offer,
+    OfferDocument,
+    Opportunity,
     OutboundMessage,
     OutboxEvent,
     PropertyInterest,
+    RecommendationLog,
+    SellerOffer,
     Visit,
     VisitStatusHistory,
 )
 from app.services.google_calendar import CalendarError, GoogleCalendarClient
 
 # Redis keys holding conversation state. The Telegram offset is kept on purpose: it marks updates already processed.
-CONVERSATION_KEYS = ("hist", "current", "results", "buf", "ver", "due", "guard", "handover", "handover_notice", "await_contact")
+CONVERSATION_KEYS = ("hist", "state", "current", "results", "buf", "ver", "due", "guard", "handover", "handover_notice",
+                     "await_contact")
 
 
 async def delete_bot_calendar_events(session) -> tuple[int, int]:
@@ -59,9 +73,11 @@ async def main() -> None:
         deleted, gone = await delete_bot_calendar_events(session)
         print(f"Google Calendar: {deleted} bot events deleted, {gone} were already gone")
         counts = {}
-        for model in (VisitStatusHistory, Visit, Offer, Handoff, PropertyInterest, LeadSearchCriteria, LeadNote,
-                      LeadSignal, LeadProfile, InboundMessage, OutboundMessage, ChannelStatusEvent, OutboxEvent,
-                      IdempotencyKey, Lead):
+        # Children first: some point at leads without cascading.
+        for model in (VisitStatusHistory, Visit, Offer, AgentQuestion, OfferDocument, SellerOffer, Handoff,
+                      RecommendationLog, Opportunity, Match, ListingMatchState, JudgeBatch, LeadNoteEmbedding,
+                      PropertyInterest, LeadSearchCriteria, LeadNote, LeadSignal, LeadProfile, ConversationTurn,
+                      InboundMessage, OutboundMessage, ChannelStatusEvent, OutboxEvent, IdempotencyKey, AiUsage, Lead):
             counts[model.__tablename__] = (await session.execute(delete(model))).rowcount
         await session.commit()
         print("Database:", ", ".join(f"{table} {n}" for table, n in counts.items() if n) or "nothing to delete")

@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.models import Project, Property, PropertyMedia, Tenant
+from app.services.photo_sets import listing_photos
 from app.services.photos import local_file
 from app.services.units import area, for_sale, units_of
 
@@ -106,11 +107,7 @@ async def collect(session: AsyncSession, tenant: Tenant, out: Path) -> dict:
     listings = list(await session.scalars(select(Property).where(Property.tenant_id == tenant.id,
                                                                  Property.status == "disponible")
                                           .order_by(Property.reference_code)))
-    media = defaultdict(list)
-    for item in await session.scalars(select(PropertyMedia).where(
-            PropertyMedia.property_id.in_([p.id for p in listings]), PropertyMedia.kind == "photo")
-            .order_by(PropertyMedia.is_cover.desc(), PropertyMedia.sort_order)):
-        media[item.property_id].append(item)
+    media = defaultdict(list, await listing_photos(session, [p.id for p in listings]))  # their buildings' too
     projects = {p.id: p for p in await session.scalars(select(Project).where(Project.tenant_id == tenant.id))}
 
     grouped: dict = defaultdict(list)

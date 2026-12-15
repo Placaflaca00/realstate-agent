@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..ai.image_embeddings import ImageEmbedder
 from ..models import ListingEmbedding, Property, PropertyMedia
 from .listing_vectors import ensure_index
+from .photo_sets import listing_photos
 from .photos import local_file
 
 IMAGE = "imagen:"
@@ -39,34 +40,39 @@ async def sync_images(session: AsyncSession, embedder: ImageEmbedder, tenant_id:
     """Embeds new or changed listing photos (at most `limit` per run) and deletes the vectors of removed ones. Returns
     how many were embedded. `photos_dir`: read the files from another folder than the website's (a backup)."""
     await ensure_index(session, embedder)
-    photos = list(await session.scalars(
-        select(PropertyMedia).join(Property, Property.id == PropertyMedia.property_id)
-        .where(Property.tenant_id == tenant_id, PropertyMedia.kind == "photo")))
+    # A building's photo is a piece of each of its typologies: embedded once, kept under each one.
+    listings = await listing_photos(session, list(await session.scalars(
+        select(Property.id).where(Property.tenant_id == tenant_id))))
+    pairs = [(property_id, photo) for property_id, photos in listings.items() for photo in photos]
     rows = await session.scalars(select(ListingEmbedding).where(ListingEmbedding.tenant_id == tenant_id,
                                                                 ListingEmbedding.model == embedder.name))
-    existing = {row.chunk: row for row in rows}
-    pending = []
-    for photo in photos:
-        row = existing.get(f"{IMAGE}{photo.id}")
+    existing = {(row.property_id, row.chunk): row for row in rows}
+    pending: dict[UUID, tuple[PropertyMedia, Path, list[UUID]]] = {}
+    for property_id, photo in pairs:
+        row = existing.get((property_id, f"{IMAGE}{photo.id}"))
         if row is None or row.content_hash != photo_key(photo):
+            if photo.id in pending:
+                pending[photo.id][2].append(property_id)
+                continue
             path = photos_dir / Path(photo.url).name if photos_dir else local_file(photo.url)
             if path is not None and path.is_file():
-                pending.append((photo, path))
-    pending = pending[:limit]
+                pending[photo.id] = (photo, path, [property_id])
+    pending_list = list(pending.values())[:limit]
     embedded = 0
-    if pending:
-        vectors = await embedder.embed_images([path for _, path in pending])
-        for (photo, _), vector in zip(pending, vectors, strict=True):
+    if pending_list:
+        vectors = await embedder.embed_images([path for _, path, _ in pending_list])
+        for (photo, _, owners), vector in zip(pending_list, vectors, strict=True):
             if vector is None:
                 continue
             chunk = f"{IMAGE}{photo.id}"
-            row = existing.get(chunk) or ListingEmbedding(tenant_id=tenant_id, property_id=photo.property_id,
-                                                          chunk=chunk, model=embedder.name)
-            row.content, row.content_hash, row.vector = photo.url, photo_key(photo), vector
-            session.add(row)
+            for property_id in owners:
+                row = existing.get((property_id, chunk)) or ListingEmbedding(
+                    tenant_id=tenant_id, property_id=property_id, chunk=chunk, model=embedder.name)
+                row.content, row.content_hash, row.vector = photo.url, photo_key(photo), vector
+                session.add(row)
             embedded += 1
-    kept = {f"{IMAGE}{photo.id}" for photo in photos}
-    stale = [row.id for chunk, row in existing.items() if chunk not in kept]
+    kept = {(property_id, f"{IMAGE}{photo.id}") for property_id, photo in pairs}
+    stale = [row.id for key, row in existing.items() if key not in kept]
     if stale:
         await session.execute(delete(ListingEmbedding).where(ListingEmbedding.id.in_(stale)))
     await session.commit()

@@ -76,17 +76,17 @@ async def test_a_client_writing_in_portuguese_is_answered_in_portuguese_and_it_i
     service = make_service(llm, maps, redis)
 
     first = await talk(service, session, tenant, "Oi, tem apartamento em Asunción?")
-    assert first_reply(first.reply, language="pt").startswith("Encontrei 3 opções (apartamentos em Asunción)")
-    assert "PROP-011 – Monoambiente en pozo, USD 48.000, na planta, entrega em dezembro de 2029" in first.reply
-    assert "Quer ver fotos" in first.reply
+    assert first_reply(first.text, language="pt").startswith("Encontrei 3 opções (apartamentos em Asunción)")
+    assert "**Monoambiente en pozo** (PROP-011)\n💰 **USD 48.000** · na planta, entrega em dezembro de 2029" in first.text
+    assert "Quer ver fotos" in first.text
     lead = await session.get(Lead, first.lead_id)
     assert lead.language == "pt"
 
     thanks = await talk(service, session, tenant, "obrigado")  # no AI: a plain thanks
-    assert thanks.reply == "De nada, Ana! Qualquer coisa, me escreva por aqui. " + replies_pt.ASK_RECOMMENDATIONS
+    assert thanks.text == "De nada, Ana! Qualquer coisa, me escreva por aqui. " + replies_pt.ASK_RECOMMENDATIONS
 
     back = await talk(service, session, tenant, "¿y algo en alquiler?")  # writes in Spanish again
-    assert "Encontré 1 opción" in back.reply and "PROP-012" in back.reply
+    assert "Encontré 1 opción" in back.text and "PROP-012" in back.text
     await session.refresh(lead)
     assert lead.language == "es"
 
@@ -97,7 +97,7 @@ async def test_a_new_client_from_a_portuguese_telegram_is_greeted_in_portuguese(
     result = await service.handle(session, tenant, channel="telegram", conversation="9", user_ref="9", name="João",
                                   texts=["Hola, vengo de la página web"], provider_message_ids=["9:1"],
                                   from_listing="PROP-010", language_hint="pt")
-    assert result.reply.startswith("Oi, João! Obrigado por me escrever ✨\n👀 Você está vendo **Departamento con balcón** "
+    assert result.text.startswith("Oi, João! Obrigado por me escrever ✨\n👀 Você está vendo **Departamento con balcón** "
                                    "(PROP-010)\n\n💰 **USD 95.000**\n📐 2 quartos")
 
 
@@ -114,16 +114,16 @@ async def test_investors_see_listings_en_pozo_and_buyers_or_renters_do_not(sessi
     invest = await talk(service, session, tenant, "y para invertir?")
     pozo = await talk(service, session, tenant, "solo en pozo")
     rent = await talk(service, session, tenant, "y en alquiler?")
-    assert re.findall(r"PROP-\d+", buy.reply) == ["PROP-010"]
-    assert set(re.findall(r"PROP-\d+", invest.reply)) == {"PROP-010", "PROP-011"}
-    assert "(departamentos en pozo)" in pozo.reply and re.findall(r"PROP-\d+", pozo.reply) == ["PROP-011"]
-    assert "en pozo, entrega en diciembre de 2029" in pozo.reply
-    assert re.findall(r"PROP-\d+", rent.reply) == ["PROP-012"]  # renting drops "en pozo"
+    assert re.findall(r"PROP-\d+", buy.text) == ["PROP-010"]
+    assert set(re.findall(r"PROP-\d+", invest.text)) == {"PROP-010", "PROP-011"}
+    assert "(departamentos en pozo)" in pozo.text and re.findall(r"PROP-\d+", pozo.text) == ["PROP-011"]
+    assert "en pozo, entrega en diciembre de 2029" in pozo.text
+    assert re.findall(r"PROP-\d+", rent.text) == ["PROP-012"]  # renting drops "en pozo"
     lead = await session.get(Lead, rent.lead_id)
     assert lead.intent == "alquilar"
 
 
-async def test_a_buyer_who_only_matches_listings_en_pozo_is_told_about_them(session, tenant, maps, redis):
+async def test_a_buyer_who_only_matches_listings_en_pozo_is_shown_them_said_to_be_en_pozo(session, tenant, maps, redis):
     await seed_apartments(session, tenant)
     llm = ScriptedLLM(
         {"intent": "buscar", "filtros": {"operation": "venta", "max_bedrooms": 0, "property_types": ["departamento"]}},
@@ -132,11 +132,13 @@ async def test_a_buyer_who_only_matches_listings_en_pozo_is_told_about_them(sess
     )
     service = make_service(llm, maps, redis)
     anywhere = await talk(service, session, tenant, "un monoambiente para comprar")
-    assert anywhere.plan == "sin_resultados"
-    assert "Sí tengo 1 opción en pozo, para invertir (todavía no se pueden habitar)" in anywhere.reply
-    # With a zone, what the zone has is shown instead, the one en pozo labeled as such
+    assert anywhere.plan == "resultados"
+    assert ("Con entrega inmediata no tengo monoambientes en venta: lo que tengo está en pozo (todavía en obra). "
+            "Encontré 1 opción (monoambientes en pozo):") in anywhere.text
+    # With a zone too: what matches en pozo, never other types or a rent of the zone (the old "alternativas")
     in_zone = await talk(service, session, tenant, "un monoambiente para comprar en Asunción")
-    assert in_zone.plan == "alternativas" and "PROP-011 – Monoambiente en pozo, USD 48.000, en pozo, entrega" in in_zone.reply
+    assert in_zone.plan == "resultados" and re.findall(r"PROP-\d+", in_zone.text) == ["PROP-011"]
+    assert "(PROP-011)\n💰 **USD 48.000** · en pozo, entrega" in in_zone.text
 
 
 async def test_monoambiente_and_portuguese_amenities(session, tenant, maps, redis):
@@ -148,9 +150,9 @@ async def test_monoambiente_and_portuguese_amenities(session, tenant, maps, redi
     )
     service = make_service(llm, maps, redis)
     mono = await talk(service, session, tenant, "un monoambiente para invertir")
-    assert "monoambientes para invertir" in mono.reply and re.findall(r"PROP-\d+", mono.reply) == ["PROP-011"]
+    assert "monoambientes para invertir" in mono.text and re.findall(r"PROP-\d+", mono.text) == ["PROP-011"]
     balcony = await talk(service, session, tenant, "apartamento com sacada")
-    assert re.findall(r"PROP-\d+", balcony.reply) == ["PROP-010"]  # "sacada" finds the listing that says "balcón"
+    assert re.findall(r"PROP-\d+", balcony.text) == ["PROP-010"]  # "sacada" finds the listing that says "balcón"
 
 
 async def test_a_budget_in_reais_is_searched_in_dollars_at_the_agencys_rate(session, tenant, maps, redis, monkeypatch):
@@ -160,8 +162,8 @@ async def test_a_budget_in_reais_is_searched_in_dollars_at_the_agencys_rate(sess
     llm = ScriptedLLM({"intent": "buscar", "idioma": "pt", "filtros": {"operation": "inversion", "max_price": 300000,
                                                                        "currency": "BRL"}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "algo para investir até 300 mil reais")
-    assert "até USD 55.000" in result.reply and re.findall(r"PROP-\d+", result.reply) == ["PROP-011"]
-    assert "Considerei R$ 300.000 como uns USD 55.000 (cotação da imobiliária: R$ 5,50 por dólar)." in result.reply
+    assert "até USD 55.000" in result.text and re.findall(r"PROP-\d+", result.text) == ["PROP-011"]
+    assert "Considerei R$ 300.000 como uns USD 55.000 (cotação da imobiliária: R$ 5,50 por dólar)." in result.text
 
 
 async def test_without_a_rate_reais_are_not_guessed(session, tenant, maps, redis, monkeypatch):
@@ -171,8 +173,8 @@ async def test_without_a_rate_reais_are_not_guessed(session, tenant, maps, redis
     llm = ScriptedLLM({"intent": "buscar", "idioma": "pt", "filtros": {"property_types": ["departamento"],
                                                                        "max_price": 300000, "currency": "BRL"}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "apartamento até 300 mil reais")
-    assert "Encontrei 3 opções" in result.reply  # searched without the budget
-    assert first_reply(result.reply, language="pt").endswith(replies_pt.ASK_BUDGET_IN_DOLLARS)
+    assert "Encontrei 3 opções" in result.text  # searched without the budget
+    assert result.closing.startswith(replies_pt.ASK_BUDGET_IN_DOLLARS)  # after the results, before their question
 
 
 async def test_listing_questions_in_portuguese_go_to_the_ai_in_portuguese_and_the_rest_is_sent_as_written():

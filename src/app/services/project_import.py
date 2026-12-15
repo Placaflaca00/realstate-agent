@@ -11,7 +11,8 @@ bedrooms, bathrooms, amenities, description, photos}]; a drafted one also stage,
 Loaded again (a new price list), units are matched by their code: a changed price is kept as that unit's price
 history, a unit missing from the new list is marked sold, and each listing's "desde" price, area and status follow its
 units (services/units.py). Texts, location and photos are only written when a typology is created, so what agents
-changed in the panel stays."""
+changed in the panel stays. The spec's shared photos are the building's: kept once, on the project, and shown by every
+typology after its own (services/photo_sets.py)."""
 import io
 import json
 from datetime import UTC, date, datetime
@@ -40,20 +41,6 @@ def photo_bytes(folder: Path, entry: str | dict) -> tuple[str, bytes]:
         buffer = io.BytesIO()
         image.convert("RGB").crop(tuple(entry["crop"])).save(buffer, "PNG")
         return name, buffer.getvalue()
-
-
-def photo_list(spec: dict, typology: dict) -> list[str | dict]:
-    """Its own photos first (the first one is the cover), then the project's, without repeating one."""
-    entries = list(typology.get("photos", []))
-    if not typology.get("replace_shared"):
-        entries += spec.get("shared_photos", [])
-    seen, unique = set(), []
-    for entry in entries:
-        key = json.dumps(entry, sort_keys=True)
-        if key not in seen:
-            seen.add(key)
-            unique.append(entry)
-    return unique
 
 
 def apply_texts(prop: Property, spec: dict, typology: dict) -> None:
@@ -110,22 +97,32 @@ def update_units(session, prop: Property, listed: list[dict]) -> dict:
     return counts
 
 
-async def add_photos(session, prop: Property, folder: Path, entries: list, written: list[Path], dry_run: bool) -> int:
-    """The listing's photos, the first one as cover. A dry run only checks that each one can be read."""
+async def add_photos(session, owner: Property | Project, folder: Path, entries: list, written: list[Path],
+                     dry_run: bool) -> int:
+    """A listing's or a building's photos, the first one as cover. A dry run only checks that each one can be read."""
+    building = isinstance(owner, Project)
+    code = building_code(owner) if building else owner.reference_code
+    entries = [json.loads(key) for key in dict.fromkeys(json.dumps(e, sort_keys=True) for e in entries)]  # each once
     for order, entry in enumerate(entries, start=1):
         name, data = photo_bytes(folder, entry)
         if dry_run:
             continue
-        saved = save_uploaded_photo(prop.reference_code, data)
+        saved = save_uploaded_photo(code, data)
         if saved is None:
-            raise ValueError(f"{prop.reference_code}: no se pudo leer la foto {name}")
+            raise ValueError(f"{code}: no se pudo leer la foto {name}")
         path, phash = saved
         written.append(path)
-        session.add(PropertyMedia(property_id=prop.id, kind="photo", url=f"/photos/{path.name}",
-                                  object_key=f"local/{path.name}", mime_type="image/jpeg",
-                                  size_bytes=path.stat().st_size, alt_text=prop.title, sort_order=order,
+        session.add(PropertyMedia(property_id=None if building else owner.id, project_id=owner.id if building else None,
+                                  kind="photo", url=f"/photos/{path.name}", object_key=f"local/{path.name}",
+                                  mime_type="image/jpeg", size_bytes=path.stat().st_size,
+                                  alt_text=owner.name if building else owner.title, sort_order=order,
                                   is_cover=order == 1, phash=phash))
     return len(entries)
+
+
+def building_code(project: Project) -> str:
+    """How a building's photo files are named (a listing's start with its code)."""
+    return f"EDIF-{project.id.hex[:8]}"
 
 
 async def load(session: AsyncSession, tenant: Tenant, spec: dict, units: list[dict], photos: Path, *, publish: bool,
@@ -144,7 +141,9 @@ async def load(session: AsyncSession, tenant: Tenant, spec: dict, units: list[di
         session.add(project)
     apply_project(project, spec, texts=created or texts)
     await session.flush()
-    report.append(f"{spec['name']}: proyecto {'nuevo' if created else 'actualizado'}, {len(units)} unidades en la lista")
+    shared = await add_photos(session, project, photos, spec.get("shared_photos", []), written, dry_run) if created else 0
+    report.append(f"{spec['name']}: proyecto {'nuevo' if created else 'actualizado'}, {len(units)} unidades en la lista"
+                  + (f", {shared} foto{'s' if shared > 1 else ''} del edificio" if shared else ""))
 
     known = {word for typology in spec["typologies"] for word in typology["list"]}
     unknown = sorted({unit["typology"] for unit in units} - known)
@@ -173,7 +172,8 @@ async def load(session: AsyncSession, tenant: Tenant, spec: dict, units: list[di
         counts = update_units(session, prop, listed)
         refresh_listing(session, prop, actor=actor)
         prop.version += 1
-        count = await add_photos(session, prop, photos, photo_list(spec, typology), written, dry_run) if new else 0
+        own = [entry for entry in typology.get("photos", []) if entry not in spec.get("shared_photos", [])]
+        count = await add_photos(session, prop, photos, own, written, dry_run) if new else 0
         await session.flush()
         listings.append(prop)
         selling = for_sale(prop)

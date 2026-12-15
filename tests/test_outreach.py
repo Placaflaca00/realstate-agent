@@ -299,10 +299,11 @@ async def test_a_yes_to_our_message_sends_the_photos_and_is_recorded(session, te
     props = await listings(session, tenant)
     session.add(PropertyMedia(property_id=props["DEMO-001"].id, url="/photos/DEMO-001.jpg"))
     lead = await quiet(session, tenant, "555")
+    sent = datetime.now(UTC) - timedelta(days=1)  # the service reads the real clock: a reply counts within answer_days
     opportunity = Opportunity(tenant_id=tenant.id, lead_id=lead.id, kind="parecida", property_id=props["DEMO-001"].id,
                               text="¡Hola, Ana! Entró una casa con vista al lago. ¿Querés que te pase las fotos?",
                               follow_up="ofrecer_fotos", facts={}, status="sent", created_by="sistema", edited=False,
-                              created_at=NOW - timedelta(days=1), sent_at=NOW - timedelta(days=1))
+                              created_at=sent, sent_at=sent)
     session.add(opportunity)
     await session.commit()
     history = ConversationHistory(redis)
@@ -322,9 +323,10 @@ async def test_a_yes_to_our_message_sends_the_photos_and_is_recorded(session, te
 async def test_no_me_escriban_mas_in_reply_stops_everything(session, tenant, maps, redis):
     await listings(session, tenant)
     lead = await quiet(session, tenant, "555")
+    sent = datetime.now(UTC) - timedelta(days=2)  # the service reads the real clock: a reply counts within answer_days
     session.add(Opportunity(tenant_id=tenant.id, lead_id=lead.id, kind="recordatorio", text="¿Seguís buscando?",
                             facts={}, status="sent", created_by="sistema", edited=False,
-                            created_at=NOW - timedelta(days=2), sent_at=NOW - timedelta(days=2)))
+                            created_at=sent, sent_at=sent))
     await session.commit()
     service = ConversationService(ScriptedLLM({"intent": "no_escribir_mas"}), maps, ConversationHistory(redis),
                                   reword=False)
@@ -378,9 +380,10 @@ async def test_suggestions_are_one_row_per_client_and_a_sent_one_leaves_the_tabl
 
     monkeypatch.setattr(settings, "panel_api_key", "test-key")
     props = await listings(session, tenant)
-    talked = await quiet(session, tenant, "1", days=0)  # wrote today (the panel counts from the real clock)
+    talked = await quiet(session, tenant, "1")
     gone = await quiet(session, tenant, "2", days=90)   # quiet long enough
     talked.name, gone.name = "Mohammed", "Rosa"
+    talked.last_contact_at = datetime.now(UTC)  # wrote today: the panel counts from the real clock, not from NOW
     looked_at(session, talked, props["DEMO-001"], days_ago=0, kind="fotos")
     await suggested(session, tenant, talked, props["DEMO-003"], score=80)
     await suggested(session, tenant, talked, props["DEMO-002"], score=60)

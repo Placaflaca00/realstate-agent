@@ -58,6 +58,9 @@ class Project(IdMixin, TenantMixin, TimestampMixin, Base):
     price_valid_until: Mapped[date | None] = mapped_column(Date)  # after it, prices are confirmed by an agent
     construction: Mapped[str | None] = mapped_column(String(300))  # "36 meses de obra; inicio a definir"
     agent_notes: Mapped[str] = mapped_column(Text, default="")    # for agents only: never shown to clients or the AI
+    # When the advisor last checked the building's photos in the panel (sections, sets, main photos): a photo added
+    # after it is "sin revisar" again.
+    photos_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Property(IdMixin, TenantMixin, TimestampMixin, Base):
@@ -133,6 +136,7 @@ class Property(IdMixin, TenantMixin, TimestampMixin, Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
     project_id: Mapped[UUID | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), index=True)
     typology: Mapped[str | None] = mapped_column(String(80))  # "Monoambiente Jr", "1 dormitorio", "Oficina"
+    photos_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # a listing of no building
     # Loaded with the listing: the bot's facts are built from them without another trip to the database.
     project: Mapped[Project | None] = relationship(lazy="selectin")
     units: Mapped[list["PropertyUnit"]] = relationship(lazy="selectin", cascade="all, delete-orphan",
@@ -162,9 +166,15 @@ class PropertyUnit(IdMixin, Base):
 
 
 class PropertyMedia(IdMixin, Base):
+    """A photo of one listing, or of a building: the building's (its facade, pool, amenities) are kept once, on the
+    project, and every typology shows them (services/photo_sets.py). `tags` are the photo's sets ("fachada",
+    "piscina", "plano"…): the bot picks photos by what they show."""
+
     __tablename__ = "property_media"
-    __table_args__ = (one_of("kind", MEDIA_KINDS),)
-    property_id: Mapped[UUID] = mapped_column(ForeignKey("properties.id", ondelete="CASCADE"), index=True)
+    __table_args__ = (one_of("kind", MEDIA_KINDS),
+                      CheckConstraint("(property_id IS NULL) <> (project_id IS NULL)", name="one_owner"))
+    property_id: Mapped[UUID | None] = mapped_column(ForeignKey("properties.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[UUID | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     kind: Mapped[str] = mapped_column(String(20), default="photo")
     url: Mapped[str] = mapped_column(String(1000))
     object_key: Mapped[str | None] = mapped_column(String(1000), unique=True)
@@ -178,6 +188,9 @@ class PropertyMedia(IdMixin, Base):
     # tastes can be matched against the photos and not only against the text the agency wrote.
     description: Mapped[str | None] = mapped_column(Text)
     description_model: Mapped[str | None] = mapped_column(String(80))
+    tags: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    featured: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")  # ⭐ one of the main 3
+    hidden: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")    # never shown to clients
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

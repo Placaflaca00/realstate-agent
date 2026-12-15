@@ -23,9 +23,10 @@ from ..ai.schemas import Judgment
 from ..core.config import settings
 from ..dialogue.facts import details
 from ..dialogue.writer import numbers
-from ..models import JudgeBatch, LeadNote, LeadProfile, Match, Property, PropertyMedia
+from ..models import JudgeBatch, LeadNote, LeadProfile, Match, Property
 from .events import emit
 from .learning import examples, log_judgment
+from .photo_sets import listing_photos
 from .ranker import is_active, order
 from .usage import Backoff
 
@@ -72,9 +73,7 @@ async def judge_context(session: AsyncSession, match: Match) -> tuple[dict, dict
     notes = list(await session.scalars(select(LeadNote).where(LeadNote.lead_id == match.lead_id,
                                                               LeadNote.status == "activa").order_by(LeadNote.created_at)))
     labels = {f"n{number}": note for number, note in enumerate(notes, start=1)}
-    photos = list(await session.scalars(select(PropertyMedia).where(
-        PropertyMedia.property_id == prop.id, PropertyMedia.kind == "photo", PropertyMedia.description.is_not(None))
-        .order_by(PropertyMedia.sort_order)))
+    photos = (await listing_photos(session, [prop.id], described=True)).get(prop.id, [])
     facts = details(prop)
     data = {key: value for key, value in facts.items() if key not in NOT_FOR_THE_JUDGE}
     if "unidades" in data:  # a project's typology: how many, which floors, sizes and prices; not every unit

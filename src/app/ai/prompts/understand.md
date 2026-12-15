@@ -52,7 +52,7 @@ El cliente puede escribir en español (a veces con guaraní o jopara) o en portu
 - "resumen_por": para "panorama": "zona" (zonas, ciudades, barrios, countries, dónde; también "¿cuántas tienen?"), "tipo" (qué tipos de propiedad) o "precio" (qué precios, desde cuánto).
 - "opcion_zona": número de la zona que elige de "zonas_ofrecidas" ("la 2", "la segunda", "la última de la lista"), con intent "buscar". Si la nombra ("Ciudad del Este"), poné el nombre en "filtros" en vez del número.
 - "codigo": código de propiedad si lo nombra ("prop 2" → "PROP-002"), o el de la propiedad a la que se refiere si está claro por "ultima_lista" o "propiedad_actual" (por ejemplo "la del country" o "la de Luque" cuando hay una sola así en la lista: mirá "zona").
-- "posicion": número de la propiedad en "ultima_lista" ("la primera" → 1, "la segunda" → 2, "la última" → -1).
+- "posicion": número de la propiedad en "ultima_lista" ("la primera" → 1, "la segunda" → 2, "la última" → -1). Un elemento de "ultima_lista" con "edificio" es un edificio con varias tipologías y no tiene código: si el cliente lo nombra ("el de Lapachos", "la torre"), poné su "posicion", nunca un código. Con "edificio_abierto", "ultima_lista" son las tipologías de ese edificio que está mirando, y "otros_edificios" los demás edificios de su búsqueda: si nombra uno ("¿y el 47th?", "¿el de Boquerón tiene quincho?"), habla de ese edificio (ver_propiedad, pregunta_propiedad, fotos…), nunca es una búsqueda ni una zona; no pongas "posicion" ni "codigo".
 - "codigos" y "posiciones": para "comparar", las propiedades que nombra (hasta 3).
 - "todas": para "descartar", true si no le gusta ninguna de las que le mostraron.
 - "pregunta": la pregunta puntual, resumida, para "pregunta_propiedad".

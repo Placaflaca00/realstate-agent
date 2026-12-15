@@ -34,9 +34,9 @@ async def test_gated_communities_in_general_are_ruled_out_or_searched(session, t
     outside = await talk(service, session, tenant, "casas en venta, nada de countries")
     gated = await talk(service, session, tenant, "¿y qué countries tienen?")
 
-    assert set(codes(outside.reply)).isdisjoint(COUNTRY)
-    assert "(casas en venta fuera de barrios cerrados)" in outside.reply
-    assert "Tengo 2 opciones (casas en venta en barrios cerrados), en Hernandarias (Paraná Country Club)" in gated.reply
+    assert set(codes(outside.text)).isdisjoint(COUNTRY)
+    assert "(casas en venta fuera de barrios cerrados)" in outside.text
+    assert "Tengo 2 opciones (casas en venta en barrios cerrados), en Hernandarias (Paraná Country Club)" in gated.text
 
 
 async def test_a_region_stands_for_its_cities_and_the_interior_is_outside_gran_asuncion(session, tenant, maps, redis):
@@ -51,9 +51,9 @@ async def test_a_region_stands_for_its_cities_and_the_interior_is_outside_gran_a
     interior = await talk(service, session, tenant, "¿y en el interior qué tienen?")
 
     assert set(state.listed) == {"DEMO-002", "DEMO-003", "DEMO-005", "DEMO-010"}  # Areguá, Ypacaraí, Luque, San Lorenzo
-    assert "Encontré 4 opciones (propiedades en venta en Central)" in central.reply
-    assert "Asunción" not in interior.reply.split("\n", 1)[1] and "Luque" not in interior.reply
-    assert "Ciudad del Este" in interior.reply
+    assert "Encontré 4 opciones (propiedades en venta en Central)" in central.text
+    assert "Asunción" not in interior.text.split("\n", 1)[1] and "Luque" not in interior.text
+    assert "Ciudad del Este" in interior.text
 
 
 def test_naming_a_city_brings_it_back_from_a_region_that_was_ruled_out():
@@ -70,7 +70,7 @@ async def test_without_an_amenity_keeps_listings_that_do_not_say(session, tenant
     llm = ScriptedLLM({"intent": "buscar", "filtros": {"operation": "venta", "property_types": ["casa"],
                                                        "cities": ["Luque", "Encarnación"], "must_not_have": ["piscina"]}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "casa en Luque o Encarnación sin pileta")
-    assert codes(result.reply) == ["DEMO-005"] and "sin piscina" in result.reply
+    assert codes(result.text) == ["DEMO-005"] and "sin piscina" in result.text
 
 
 def test_wanting_and_not_wanting_an_amenity_replace_each_other():
@@ -101,9 +101,9 @@ async def test_bigger_than_what_was_shown_and_a_larger_budget(session, tenant, m
     bigger = await talk(service, session, tenant, "algo más grande")
     stretch = await talk(service, session, tenant, "puedo estirar un poco")
 
-    assert sorted(codes(shown.reply)) == ["DEMO-001", "DEMO-005", "DEMO-007"]  # 100, 140 and 160 m² in the seed
-    assert "de 180 m² construidos o más" in bigger.reply  # 10% over the biggest shown, rounded
-    assert "hasta USD 360.000" in stretch.reply
+    assert sorted(codes(shown.text)) == ["DEMO-001", "DEMO-005", "DEMO-007"]  # 100, 140 and 160 m² in the seed
+    assert "de 180 m² construidos o más" in bigger.text  # 10% over the biggest shown, rounded
+    assert "hasta USD 360.000" in stretch.text
 
 
 async def test_like_number_two_but_cheaper(session, tenant, maps, redis):
@@ -112,12 +112,12 @@ async def test_like_number_two_but_cheaper(session, tenant, maps, redis):
                       {"intent": "buscar", "ajuste": "mas_barato", "posicion": 1, "quitar": ["zona"]})
     service = make_service(llm, maps, redis)
     listed = await talk(service, session, tenant, "el country")
-    first = codes(listed.reply)[0]
+    first = codes(listed.text)[0]
     price = "1.200.000" if first == "PROP-002" else "790.000"
 
     cheaper = await talk(service, session, tenant, "como la primera pero más barata")
 
-    assert f"de menos de USD {price}" in cheaper.reply
+    assert f"de menos de USD {price}" in cheaper.text
 
 
 async def test_an_approximate_budget_allows_a_little_over(session, tenant, maps, redis):
@@ -125,7 +125,7 @@ async def test_an_approximate_budget_allows_a_little_over(session, tenant, maps,
     llm = ScriptedLLM({"intent": "buscar", "precio_aproximado": True,
                        "filtros": {"operation": "venta", "property_types": ["casa"], "max_price": 110_000}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "casa por unos 110 mil")
-    assert codes(result.reply) == ["DEMO-005"] and "hasta USD 121.000" in result.reply  # USD 120.000 is close enough
+    assert codes(result.text) == ["DEMO-005"] and "hasta USD 121.000" in result.text  # USD 120.000 is close enough
 
 
 # ---------- None of these, similar ones, comparing ----------
@@ -140,8 +140,8 @@ async def test_none_of_them_discards_the_page_shown(session, tenant, maps, redis
     none = await talk(service, session, tenant, "no me gusta ninguna")
     others = await talk(service, session, tenant, "sí")
 
-    assert none.reply.startswith(replies.DISCARDED_ALL.format(count=3)) and none.reply.endswith(replies.SHOW_OTHERS)
-    assert others.plan == "resultados" and set(codes(others.reply)).isdisjoint(codes(first.reply))
+    assert none.text.startswith(replies.DISCARDED_ALL.format(count=3)) and none.text.endswith(replies.SHOW_OTHERS)
+    assert others.plan == "resultados" and set(codes(others.text)).isdisjoint(codes(first.text))
     discarded = await session.scalars(select(PropertyInterest).where(PropertyInterest.status == "descartada"))
     assert len(list(discarded)) == 3
 
@@ -150,8 +150,8 @@ async def test_similar_listings_are_the_same_kind_at_a_similar_price(session, te
     await seed_inventory(session, tenant)
     llm = ScriptedLLM({"intent": "similares", "codigo": "DEMO-001"})
     result = await talk(make_service(llm, maps, redis), session, tenant, "¿tenés otra como la DEMO-001?")
-    assert result.plan == "parecidas" and codes(result.reply) == ["DEMO-001", "DEMO-007"]  # named once, in the intro
-    assert "Parecidas a Casa en San Bernardino (DEMO-001), casas en venta, entre USD 210.000 y USD 350.000:" in result.reply
+    assert result.plan == "parecidas" and codes(result.text) == ["DEMO-001", "DEMO-007"]  # named once, in the intro
+    assert "Parecidas a Casa en San Bernardino (DEMO-001), casas en venta, entre USD 210.000 y USD 350.000:" in result.text
 
 
 async def test_not_available_offers_similar_ones_and_a_yes_shows_them(session, tenant, maps, redis):
@@ -163,7 +163,7 @@ async def test_not_available_offers_similar_ones_and_a_yes_shows_them(session, t
     similar = await talk(service, session, tenant, "sí")
 
     assert gone.plan == "no_disponible" and similar.plan == "parecidas"
-    assert codes(similar.reply) == ["DEMO-001", "DEMO-007"]
+    assert codes(similar.text) == ["DEMO-001", "DEMO-007"]
 
 
 async def test_comparing_puts_the_data_side_by_side_without_an_opinion(session, tenant, maps, redis):
@@ -174,9 +174,9 @@ async def test_comparing_puts_the_data_side_by_side_without_an_opinion(session, 
 
     result = await talk(service, session, tenant, "¿cuál me recomendás?")
 
-    assert result.plan == "comparacion" and sorted(set(codes(result.reply))) == ["PROP-003", "PROP-004"]
-    assert "• USD 550.000 · 3 dorm. · 220 m² construidos" in result.reply
-    assert result.reply.endswith(replies.COMPARE_FOOTER)
+    assert result.plan == "comparacion" and sorted(set(codes(result.text))) == ["PROP-003", "PROP-004"]
+    assert "• USD 550.000 · 3 dorm. · 220 m² construidos" in result.text
+    assert result.text.endswith(replies.COMPARE_FOOTER)
 
 
 # ---------- Agency questions ----------
@@ -192,10 +192,10 @@ async def test_agency_questions_get_the_agency_text_or_go_to_an_agent(session, t
     bot = await talk(service, session, tenant, "¿sos un robot?")
     opinion = await talk(service, session, tenant, "¿Lambaré es seguro?")
 
-    assert unsigned(hours.reply).endswith("Atendemos de lunes a viernes de 8 a 18.") and hours.handoff_id is None
-    assert fee.reply.endswith(replies.CONSULT_TO_AGENT.format(topic="la comisión")) and fee.handoff_id
-    assert "asistente virtual" in bot.reply
-    assert opinion.reply == replies.AGENT_ALREADY  # the same agent request, which now has both questions
+    assert unsigned(hours.text).endswith("Atendemos de lunes a viernes de 8 a 18.") and hours.handoff_id is None
+    assert fee.text.endswith(replies.CONSULT_TO_AGENT.format(topic="la comisión")) and fee.handoff_id
+    assert "asistente virtual" in bot.text
+    assert opinion.text == replies.AGENT_ALREADY  # the same agent request, which now has both questions
     handoff = await session.get(Handoff, fee.handoff_id)
     assert handoff.reason == "fuera_de_alcance"
     assert handoff.summary == "Consulta (comision): ¿cuánto cobran de comisión?\nConsulta (opinion): ¿Lambaré es seguro?"
@@ -220,7 +220,7 @@ async def test_a_question_without_data_offers_an_agent_and_yes_sends_the_questio
     asked = await talk(service, session, tenant, "¿la PROP-003 tiene título?")
     yes = await talk(service, session, tenant, "sí")
 
-    assert unsigned(asked.reply).endswith("De PROP-003 no tengo ese dato.\n\n" + replies.ASK_ADVISOR_QUESTION)
+    assert unsigned(asked.text).endswith("De PROP-003 no tengo ese dato.\n\n" + replies.ASK_ADVISOR_QUESTION)
     handoff = await session.get(Handoff, yes.handoff_id)
     assert handoff.reason == "fuera_de_alcance" and handoff.summary == "Pregunta sobre PROP-003: ¿tiene título?"
 
@@ -234,7 +234,7 @@ async def test_photos_and_a_question_in_one_message_are_both_answered(session, t
                        "tambien": [{"intent": "pregunta_propiedad", "pregunta": "¿acepta mascotas?"}]})
     result = await talk(make_service(llm, maps, redis), session, tenant,
                         "mandame fotos de la PROP-003 y decime si acepta mascotas")
-    first, second = result.reply.split("\n\n", 1)
+    first, second = result.text.split("\n\n", 1)
     assert "PROP-003" in first and second.startswith("Sobre Casa en Ciudad del Este (PROP-003) tengo estos datos")
     assert "• Acepta mascotas: sí" in second
 
@@ -244,8 +244,9 @@ async def test_a_search_and_an_agency_question_in_one_message(session, tenant, m
     llm = ScriptedLLM({"intent": "buscar", "filtros": {"cities": ["Luque"]},
                        "tambien": [{"intent": "consulta", "tema": "financiacion"}]})
     result = await talk(make_service(llm, maps, redis), session, tenant, "casas en Luque, ¿tienen financiación?")
-    assert codes(result.reply) == ["DEMO-005"]
-    assert unsigned(result.reply).endswith(replies.CONSULT_TO_AGENT.format(topic="la financiación"))
+    assert codes(result.text) == ["DEMO-005"]
+    # Answered once the results are shown, before their question.
+    assert unsigned(result.closing).startswith(replies.CONSULT_TO_AGENT.format(topic="la financiación"))
     assert result.handoff_id is not None
 
 
@@ -258,7 +259,7 @@ async def test_nothing_found_counts_what_each_change_would_give(session, tenant,
     result = await talk(make_service(llm, maps, redis), session, tenant, "casa de 3 piezas hasta 100 mil")
     assert result.plan == "sin_resultados"
     # Every listing of the seed has 3 bedrooms, so fewer bedrooms would not help and is not offered.
-    assert "Sí tengo 6 opciones con otro presupuesto y 3 opciones de otro tipo de propiedad. ¿Qué cambiamos?" in result.reply
+    assert "Sí tengo 6 opciones con otro presupuesto y 3 opciones de otro tipo de propiedad. ¿Qué cambiamos?" in result.text
 
 
 # ---------- References the AI gets ----------
@@ -280,7 +281,7 @@ async def test_the_cheapest_of_everything_needs_no_other_criteria(session, tenan
                       {"intent": "buscar", "quitar": ["operacion"], "filtros": {"sort": "precio_menor"}})
     service = make_service(llm, maps, redis)
     sale = await talk(service, session, tenant, "¿cuál es la más barata que tenés para comprar?")
-    assert codes(sale.reply)[:2] == ["PROP-004", "DEMO-003"]  # USD 44.100, then USD 45.000
+    assert codes(sale.text)[:2] == ["PROP-004", "DEMO-003"]  # USD 44.100, then USD 45.000
 
 
 async def test_two_requests_about_different_listings_each_get_their_own(session, tenant, maps, redis):
@@ -290,9 +291,9 @@ async def test_two_requests_about_different_listings_each_get_their_own(session,
                        "tambien": [{"intent": "ver_propiedad", "posicion": 2}]})
     service = make_service(llm, maps, redis)
     listed = await talk(service, session, tenant, "qué tenés en CDE")
-    first, second = codes(listed.reply)[:2]
+    first, second = codes(listed.text)[:2]
 
     result = await talk(service, session, tenant, "fotos de la 1 y contame de la 2")
 
-    photos_part, details_part = result.reply.split("\n\n", 1)
+    photos_part, details_part = result.text.split("\n\n", 1)
     assert f"({first})" in photos_part and f"({second})" in details_part and f"({first})" not in details_part

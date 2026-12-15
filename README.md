@@ -2,6 +2,9 @@
 
 A conversational real estate assistant for WhatsApp, Telegram and the web. It uses the same architecture as the `ultra` ice cream backend (FastAPI api + worker + Postgres + Redis + MinIO + a CrewAI LLM), with a real estate domain instead of catalog and orders.
 
+**Rules we always follow** (the AI never decides, the code does; every fact from the database; Spanish and Portuguese;
+privacy): see [`CLAUDE.md`](CLAUDE.md).
+
 ## Status
 
 This is a draft. So far it has the **data model, folder layout, migrations, property map location (PostGIS), and "near a named place" search via Google Maps**. Channels, worker and AI are still to build (see "Next steps").
@@ -36,7 +39,7 @@ Postgres image is built from `docker/postgres.Dockerfile` (PostGIS + pgvector, P
 
 - `scripts/start_demo.sh`: starts the database, runs migrations and a pre-flight check (Postgres, Redis on the Pi, Groq, Telegram, Google Maps, Google Calendar, demo agent, recommender), then the website, the bot and the recommender worker (`logs/recommender.log`), and keeps the Mac awake while the bot runs.
 - `scripts/stop_demo.sh` (`--all` also stops the database).
-- `PYTHONPATH=src:scripts uv run python scripts/reset_demo.py --yes`: deletes all leads, visits, chats and the calendar events the bot created; keeps the listings.
+- `PYTHONPATH=src:scripts uv run python scripts/reset_demo.py --yes`: deletes all leads, visits, chats, owners' offers, the recommender's matches and messages, the AI costs and the calendar events the bot created; keeps the listings (photos, vectors), the outreach rules and the advisor's kept answers. Run `scripts/backup_data.sh` first.
 - `scripts/backup_data.sh <name>`: saves the database and the listing photos to `backups/<date>-<name>/` (git-ignored: it holds client chats).
 - `scripts/restore_data.sh backups/<folder>`: stops the bot and the website, backs up what is there now, then puts that backup back.
   `backups/2026-10-27-datos-de-prueba/` has the test data from before the official listings (15 listings, 4 test clients with their chats).
@@ -69,7 +72,22 @@ for clients.
 ## Photos
 
 - Listing photos live in `src/app/web/photos/` as `<CODE>.jpg` (cover), `<CODE>-2.jpg`, … and are registered in `property_media` with a perceptual fingerprint by `scripts/seed_demo.py`. The demo ones are illustrations drawn by `scripts/generate_demo_photos.py`; replace them with real photos (same names), rerun the seed, and restart the bot.
-- **The bot sends photos:** when the client asks for photos, the code sends that listing's real files (max 5, one Telegram album).
+- **The bot sends photos:** when the client asks for photos, the code sends that listing's real files (one Telegram album: 5 of a listing, up to 10 of a building or a set). "Fotos de la pileta", "los planos", "el quincho": only the photos in that set (`photo_sets.asked_sets`, the client's words read by code). A building's set goes after its cover, so a pool photo never goes alone. A set with no photo is said as it is, and the advisor is offered:
+  - the listing says it has it: "todavía no tengo fotos de la piscina, aunque su ficha dice que tiene";
+  - the listing does not say it: "en la ficha no figura";
+  - "sí" sends her the request as a question she can answer.
+- **A building's photos are kept once** (`services/photo_sets.py`): its facade, pool and amenities live on the project (`property_media.project_id`), and each typology shows them after its own (its plan, its rooms). A typology's photos start with the building's cover.
+- **Sets:** each photo is in one or more sets (fachada, piscina, quincho, amenities, plano, dormitorio…), so the code picks photos by what they show. They are seeded from what the vision model wrote about the photo ("Amenities: terraza con piscina" is also the pool), and the advisor corrects them in the panel.
+- **In the panel** (a listing's editor → Fotos): the building's section, then each typology's, grouped by set. For each photo you can:
+  - change its sets;
+  - make it the cover;
+  - mark it ⭐ main: up to 3 per section, the photos that go with a result. With none chosen, the code uses the cover and the best photo of each set;
+  - move it between the building and its typologies;
+  - hide it: no client sees it, and the recommender and photo recognition skip it;
+  - delete it.
+
+  The code warns, for free, about what is missing or contradicts the listing: no facade photo, "dice piscina" with no pool photo, a pool photo when the listing has no pool, a typology with no plan. **"Ya las revisé"** marks the building as checked, and a photo added later turns it back to "sin revisar". The listings list shows "fotos sin revisar".
+- `scripts/split_building_photos.py [--yes]` moved the copies loaded before (08/11/2026: 185 photos → 69, the same files byte for byte), after a backup. New projects (the importer, a brochure accepted in Captaciones) keep their shared photos on the building from the start.
 - **The client sends a photo:** recognized by code, never by the AI (`services/photos.py`): perceptual hash for the same photo re-sent/compressed, then ORB keypoint matching for screenshots and crops. Match → the conversation continues about that listing. Close to two listings → the bot lists them and asks. No match → a fixed reply (website link, or describe what you like); no AI cost. Client photos are not stored. Limit: `GUARD_IMAGES_PER_DAY` (10).
 - Thresholds (`ORB_MIN_INLIERS`, `ORB_MIN_RATIO`, `MIN_INLIER_SHARE`, …) were measured on the demo photos; re-check them once real photos are loaded.
 - **Scale:** the client photo is not compared with every listing photo. Keypoints of all listing photos live in one FLANN/LSH index; only the 8 best-voted photos get the geometric check. Measured: 1,000 listing photos ≈ 0.3 s per client photo (it was ~10 s comparing one by one). Keypoints are cached in `.cache/photo_features/`, so restarts don't recompute them. Memory ≈ 32 KB per photo (10,000 photos ≈ 320 MB).
@@ -105,11 +123,13 @@ PYTHONPATH=src uv run python scripts/chat.py "hola" "busco casa"   # same brain 
   - Older links that carry only `PROP-001` still count as the website.
   - A new place (an ad, a QR) gets its own word in `START_SOURCES` (`workers/telegram_bot.py`).
 - **The advisor:** a new client's first reply is the advisor's (`ADVISOR_NAME`, `ADVISOR_TITLE` and `ADVISOR_SHORT_NAME` in `.env`).
-  - **From the chat, only "hola":** the advisor's welcome, as written.
+  - **From the chat, only "hola"** (or Telegram's Start button): the advisor's welcome, as written and signed. The same for a known client who says hello with no chat going on.
   - **From the chat, with a question:** "¡Hola! Gracias por contactarme ✨" and then the answer.
+  - **"Quiero ver el catálogo"**, "mostrame la página", "pasame el link" (read by code, `understanding.CATALOG`): the catalog's link, at any time. "El catálogo de Lapachos" goes to the AI.
   - **From a listing's button:** straight to that listing ("Gracias por escribirme por …"), with its price, what is left and the next step.
   - **The signature:** every first reply ends with the advisor's name and title. The website link is added unless they came from the website.
   - From the second message on, the bot goes straight to the point.
+- **A client who comes back** (after `NEW_SESSION_AFTER_HOURS`) and says hello gets a warm welcome, never reworded: "¡Hola de nuevo, Mohammed! 😊 ¡Qué alegría leerte otra vez!", where they left off (the last listing they opened: "te quedaste viendo … (PROP-006). ¿Querés que sigamos con esa?"; else their search), what was sold meanwhile, their visits, the catalog for anything else, and "Cecilia está para ayudarte en lo que necesites ✨". With a request instead, "¡Hola de nuevo…! ¡Qué alegría leerte otra vez!" and the answer.
 - `PUBLIC_WEBSITE_URL` must open from a client's phone: `localhost` only works on this Mac.
 
 ### Owners who offer a property ("Captaciones")
@@ -139,6 +159,28 @@ Telegram → Redis queue (waits 2.5 s so several quick messages are one turn) �
    the AI rewords it (`ai/prompts/write.md`), and the code checks the result: any code, price, number, link, promise
    ("dame un segundo"), apology for earlier messages, or dropped listing that is not in the facts → the template is sent.
    Lists of visit times and photo messages are never reworded.
+
+### Results come as messages, a building once (`dialogue/cards.py`)
+
+- **A search shows results, not listings.** A building (a project) is one result with its typologies that match; a listing of no building is one too. The SQL still finds typologies (up to 30); the code groups them, and the total counts a building once (`property_search.count_options`).
+- **Each result is its own message:** its 3 main photos (the ⭐ of the panel, `photo_sets.main_photos`) with its card under them. When the client looks for something with photos of its own ("con piscina"), its photo takes the last ⭐'s place, never the cover's.
+  - A building's card: from what price, which rooms and sizes, where, units left, what the building has. A unit's own things (balcón, placard) stay out.
+  - A listing's card: its code, price, size and place.
+- **Order of the messages:** a short intro ("Encontré 3 edificios (…)") first, then the cards, then the question: "¿Cuál te interesa? Decime el número". When there are more: "Hay 2 más: ¿querés ver más?". Notes and other answers of the same message go after the cards, before the question.
+- **Opening a building** ("la 2", "el de Lapachos", or just "Lapachos", read by code):
+  - its photos and full card (who builds it, the works, the payment plan);
+  - a **map pin**: the exact point when the agency shows the address, else the public one;
+  - one message per typology (its plan, its price, units left), the cheapest first, 3 at a time;
+  - "ver más" goes on with its typologies, then back to the other results.
+- **What the bot remembers** (`DialogueState`):
+  - `listed`: one code per result (a building's first typology stands for it);
+  - `buildings`: which results are buildings and their typologies;
+  - `building` / `typologies`: the building opened.
+  "La 2" is about the list the client is looking at. The AI sees a building by its name and position, never a code.
+- **No buttons:** the client answers with the number or the name, the same on Telegram and WhatsApp.
+- **Each channel shows the same turn its own way:**
+  - Telegram: the photos as an album with the card as its caption, the pin as a venue. Photos sent once go again by their Telegram file id, without uploading.
+  - WhatsApp (`channels/whatsapp.py`, ready but not connected until the agency has its number): **one image per result**, its main photo, with the card as caption; the pin as a location message; bold as `*…*`.
 
 ### How clients refine a search (all decided by code, counted in SQL)
 
@@ -193,7 +235,7 @@ With Groq's free plan (about 8,000 tokens per minute) several people chatting at
 ## Investment: listings en pozo
 
 - In the panel each listing has an **Etapa**: *Terminada* or *En pozo / preventa*, and for en pozo the delivery month. En pozo can only be for sale (the panel and the API enforce it).
-- Buying (`venta`) and renting only offer finished listings; a client who wants to invest (`inversion`: "para invertir", "en pozo", "preventa", "na planta") sees the en pozo ones plus the finished ones for sale. A buyer whose search also matches listings en pozo is told about them in a note.
+- Buying (`venta`) and renting only offer finished listings; a client who wants to invest (`inversion`: "para invertir", "en pozo", "preventa", "na planta") sees the en pozo ones plus the finished ones for sale. A buyer whose search also matches listings en pozo is told about them in a note. A buyer whose search only matches listings en pozo sees those, after "Con entrega inmediata no tengo departamentos en venta en Ciudad del Este: lo que tengo está en pozo (todavía en obra)." (same type, rooms and zone: other types are never mixed in).
 - The website has an "Invertir" filter with the same rule, and cards say "En pozo · entrega <mes año>".
 - Vocabulary the bot understands (both languages): monoambiente / estudio / studio / kitnet (no bedrooms), loft, penthouse / cobertura, "N ambientes" (N-1 bedrooms), sacada, churrasqueira, vaga, condomínio fechado, chácara, quartos, suítes… (`src/app/ai/prompts/understand.md`).
 
@@ -315,11 +357,12 @@ src/app/
 │   ├── providers.py     Claude / Groq: one call = one JSON form of a given schema
 │   ├── vision.py        describes client photos that are not ours (similar listings are then searched by code)
 │   └── prompts/         understand.md, write.md
-├── dialogue/            one client turn: understanding.py → policy.py (+ facts.py SQL) → replies.py + writer.py
+├── dialogue/            one client turn: understanding.py → policy.py (+ facts.py SQL) → replies.py + writer.py;
+│                        cards.py: each result as its own message (photos + card, a map pin)
 ├── api/
 │   ├── v1/              REST routers: properties, leads, visits, agents, public/*, admin/*
 │   └── webhooks/        telegram.py, whatsapp.py: validate, dedupe, buffer, enqueue (no LLM calls here)
-├── channels/            Telegram/WhatsApp adapters: normalize inbound, send outbound
+├── channels/            telegram.py (polling, albums, venues), whatsapp.py (Cloud API messages, not connected yet)
 ├── services/            business rules: property search/matching, visit scheduling, lead assignment
 ├── repositories/        DB queries used by services
 └── workers/             conversation worker, outbox publisher, outbound dispatcher, reminders
@@ -340,6 +383,7 @@ erDiagram
     Agent ||--o{ AgentTimeOff : ""
     Agent ||--o{ Property : lists
     Property ||--o{ PropertyMedia : photos
+    Project ||--o{ PropertyMedia : "building photos"
     Property ||--o{ PropertyStatusHistory : ""
     Property ||--o{ PropertyPriceHistory : ""
     Agent ||--o{ Lead : "assigned"

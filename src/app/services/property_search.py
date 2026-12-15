@@ -297,6 +297,15 @@ async def count_properties(session: AsyncSession, tenant_id: UUID, filters: Sear
         *filter_conditions(tenant_id, filters, lead_id, loose_zones), *near_conditions, *priced)) or 0
 
 
+async def count_options(session: AsyncSession, tenant_id: UUID, filters: SearchFilters, places: list[ResolvedPlace],
+                        lead_id: UUID | None = None, loose_zones: bool = False) -> int:
+    """How many results the matches make: a building's typologies count once (services/photo_sets.py)."""
+    near_conditions, _ = _near(places)
+    one = func.coalesce(Property.project_id, Property.id)
+    return await session.scalar(select(func.count(func.distinct(one))).select_from(Property).where(
+        *filter_conditions(tenant_id, filters, lead_id, loose_zones), *near_conditions)) or 0
+
+
 # What a listing is offered as: its operation, or "en_pozo" (only for investors) when it is not built yet.
 MARKET = case((Property.stage == "en_pozo", "en_pozo"), else_=Property.operation)
 

@@ -30,6 +30,8 @@ from ..core.config import settings
 from ..core.db import SessionLocal
 from ..core.language import from_telegram, pick, speaking
 from ..core.redis import create_redis, key
+from ..dialogue.cards import Card
+from ..dialogue.facts import Pin
 from ..models import Lead, OutboundMessage, Property, SellerOffer, Tenant
 from ..services import handoffs, knowledge, project_draft, project_update, seller_offers
 from ..services.conversation import ConversationService, forget_saved_search
@@ -351,17 +353,20 @@ async def _handle_batch(bot: "Bot", batch: ConversationBatch) -> None:
                                       language_hint=from_telegram(sender.get("language_code")), documents=documents,
                                       location=location)
     action = f"{result.intent or '-'} -> {result.plan}"
-    logger.info("chat %s -> action=%s photos=%s", chat, action, len(result.photos))
+    logger.info("chat %s -> action=%s cards=%s photos=%s", chat, action, len(result.cards), len(result.photos))
     for message_id in buttons_pressed:  # "/start web-PROP-003" says nothing to them: the listing's card replaces it
         try:
             await telegram.delete_message(chat, message_id)
         except (httpx.HTTPError, TelegramError):
             logger.info("could not delete the /start of chat %s", chat)
-    if result.reply and not (result.card_photo and await send_card(telegram, chat, result.card_photo, result.reply,
+    if result.reply and not (result.card_photo and await send_card(bot, chat, result.card_photo, result.reply,
                                                                    result.lead_id)):
         await send(telegram, chat, result.reply, result.lead_id)
+    await send_cards(bot, chat, result.cards, result.lead_id)
+    if result.closing:
+        await send(telegram, chat, result.closing, result.lead_id)
     if result.photos:
-        await send_listing_photos(telegram, chat, result.photos)
+        await send_listing_photos(bot, chat, result.photos)
     if result.booked_visit_id:
         await notify_agent(telegram, result.booked_visit_id)
     if result.handoff_id:
@@ -378,6 +383,7 @@ async def _handle_batch(bot: "Bot", batch: ConversationBatch) -> None:
         await notify_offer(bot, result.ready_offer)
 
 
+MAX_FILE_IDS = 5000  # photo ids kept in memory (more: forgotten, the photos are uploaded again)
 DRAFT_EVENT = "borrador"   # queued by a reading that finished: the bot asks the sender what the project still needs
 DRAFT_PURPOSE = "proyectos"
 DRAFT_STUCK_MINUTES = 60   # a reading this old was lost (the bot restarted): the advisor gets the project as it is
@@ -674,6 +680,7 @@ class Bot:
     project_reader: ProjectReader | None = None  # brochure step 2: reads the whole project; None: the code cannot
     queue: ConversationQueue | None = None    # where a project read in the background asks its sender what is missing
     tasks: set = field(default_factory=set)   # background readings running (kept so they are not garbage collected)
+    file_ids: dict[str, str] = field(default_factory=dict)  # photo URL -> its Telegram file id (sent before)
 
 
 def parse_button(data: str) -> tuple[str, UUID, int | None] | None:
@@ -777,30 +784,74 @@ async def photo_reply(match: PhotoMatch) -> str:
     return pick(PHOTO_NOT_RECOGNIZED, PHOTO_NOT_RECOGNIZED_PT).format(website=settings.public_website_url)
 
 
-async def send_listing_photos(telegram: TelegramClient, chat: str, urls: list[str]) -> None:
-    files = [(path.name, path.read_bytes()) for path in (local_file(url) for url in urls) if path]
+async def send_album(bot: "Bot", chat: str, urls: list[str] | tuple[str, ...], caption: str | None = None) -> bool:
+    """Listing photos as one album (`caption` under them). A photo sent before goes by the id Telegram gave it, not
+    uploaded again. False when none of the photos is here."""
+    kept, photos = [], []
+    for url in list(urls)[:10]:
+        if url in bot.file_ids:
+            kept.append(url)
+            photos.append((url, bot.file_ids[url]))
+        elif (path := local_file(url)) is not None and path.is_file():
+            kept.append(url)
+            photos.append((path.name, path.read_bytes()))
+    if not photos:
+        return False
+    ids = await bot.telegram.send_photos(chat, photos, caption=caption)
+    if len(ids) == len(kept):
+        if len(bot.file_ids) > MAX_FILE_IDS:
+            bot.file_ids.clear()
+        bot.file_ids.update(zip(kept, ids, strict=True))
+    return True
+
+
+async def send_listing_photos(bot: "Bot", chat: str, urls: list[str]) -> None:
     try:
-        await telegram.send_photos(chat, files)
+        await send_album(bot, chat, urls)
     except (httpx.HTTPError, TelegramError):
         logger.exception("sending listing photos failed for chat %s", chat)
 
 
-async def send_card(telegram: TelegramClient, chat: str, photo_url: str, text: str, lead_id) -> bool:
+async def send_cards(bot: "Bot", chat: str, cards: list, lead_id) -> None:
+    """Each result as its own message: its photos as an album with its card under them (the card alone without
+    photos, or when it is longer than a caption), and a map pin as a venue (dialogue/cards.py)."""
+    for item in cards:
+        if isinstance(item, Pin):
+            try:
+                await bot.telegram.send_venue(chat, item.latitude, item.longitude, item.name, item.address)
+            except (httpx.HTTPError, TelegramError):
+                logger.exception("sending a map pin failed for chat %s", chat)
+            continue
+        if isinstance(item, Card) and item.photos and len(plain(item.text)) <= 1024:
+            try:
+                if await send_album(bot, chat, item.photos, caption=item.text):
+                    await log_sent(lead_id, chat, item.text)
+                    continue
+            except (httpx.HTTPError, TelegramError):
+                logger.exception("sending a result's photos failed for chat %s", chat)
+        await send(bot.telegram, chat, item.text, lead_id)
+
+
+async def send_card(bot: "Bot", chat: str, photo_url: str, text: str, lead_id) -> bool:
     """A listing's photo with the reply as its caption (what they opened on the website, at a glance). False when it
     cannot go that way (no file, a caption too long, Telegram failing): then the reply goes as a plain message."""
-    path = local_file(photo_url)
-    if path is None or not path.is_file() or len(plain(text)) > 1024:
+    if len(plain(text)) > 1024:
         return False
     try:
-        await telegram.send_photos(chat, [(path.name, path.read_bytes())], caption=text)
+        if not await send_album(bot, chat, [photo_url], caption=text):
+            return False
     except (httpx.HTTPError, TelegramError):
         logger.exception("sending the listing card failed for chat %s", chat)
         return False
+    await log_sent(lead_id, chat, text)
+    return True
+
+
+async def log_sent(lead_id, chat: str, text: str, status: str = "sent") -> None:
     async with SessionLocal() as session:
         session.add(OutboundMessage(lead_id=lead_id, channel="telegram", recipient=chat, text=text[:4000],
-                                    status="sent", attempts=1))
+                                    status=status, attempts=1))
         await session.commit()
-    return True
 
 
 async def send(telegram: TelegramClient, chat: str, text: str, lead_id) -> None:
@@ -810,10 +861,7 @@ async def send(telegram: TelegramClient, chat: str, text: str, lead_id) -> None:
     except (httpx.HTTPError, TelegramError):
         logger.exception("sendMessage failed for chat %s", chat)
         status = "failed"
-    async with SessionLocal() as session:
-        session.add(OutboundMessage(lead_id=lead_id, channel="telegram", recipient=chat, text=text[:4000],
-                                    status=status, attempts=1))
-        await session.commit()
+    await log_sent(lead_id, chat, text, status)
 
 
 async def main() -> None:

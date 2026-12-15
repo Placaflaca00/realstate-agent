@@ -31,3 +31,20 @@ def telegram_html(text: str) -> str:
         last = match.end()
     parts.append(_auto(text[last:]))
     return "".join(parts)
+
+
+def _auto_whatsapp(segment: str) -> str:
+    names = [re.escape(settings.advisor_name)] if settings.advisor_name else []
+    pattern = re.compile("|".join([PRICE, AREA, *names]))
+    return pattern.sub(lambda m: f"*{m.group(0)}*", segment.replace("**", ""))
+
+
+def whatsapp_text(text: str) -> str:
+    """For WhatsApp, whose bold is *one asterisk*: the marked parts and the key data in it."""
+    parts, last = [], 0
+    for match in MARKED.finditer(text):
+        parts.append(_auto_whatsapp(text[last:match.start()]))
+        parts.append(f"*{match.group(1)}*")
+        last = match.end()
+    parts.append(_auto_whatsapp(text[last:]))
+    return "".join(parts)

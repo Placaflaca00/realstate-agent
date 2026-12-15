@@ -37,13 +37,14 @@ from ...models import (
 )
 from ...models.leads import NOTE_CATEGORIES, NOTE_TOPICS, OUTREACH_MODES, SELLER_OFFER_STATUSES
 from ...models.properties import CURRENCIES, OPERATIONS, PROPERTY_STATUSES, PROPERTY_TYPES, STAGES, UNIT_STATUSES
-from ...services import knowledge, metrics, outreach, project_update, quality, ranker, seller_offers
+from ...services import knowledge, metrics, outreach, photo_sets, project_update, quality, ranker, seller_offers
 from ...services.documents import stored_file
 from ...services.google_maps import GoogleMapsClient
 from ...services.learning import label_match
 from ...services.photos import local_file, save_uploaded_photo
 from ...services.project_checklist import apply_answer, missing
 from ...services.project_draft import drafts_folder, include
+from ...services.project_import import building_code
 from ...services.public_location import refresh_public_location
 from ...services.taste_profile import active_notes, agent_note, agent_remove, behaviour
 from ...services.units import KEPT_BY_AGENT, for_sale, project_of, refresh_listing, set_price, units_of
@@ -105,7 +106,7 @@ class StatusChange(BaseModel):
     reason: str | None = Field(default=None, max_length=300)
 
 
-def summary(prop: Property, cover: str | None, buyer: Lead | None = None) -> dict:
+def summary(prop: Property, cover: str | None, buyer: Lead | None = None, photos_reviewed: bool | None = None) -> dict:
     return {
         "id": str(prop.id), "code": prop.reference_code, "title": prop.title, "status": prop.status,
         "project": project_of(prop).name if project_of(prop) else None, "typology": prop.typology,
@@ -115,7 +116,7 @@ def summary(prop: Property, cover: str | None, buyer: Lead | None = None) -> dic
         "city": prop.city, "neighborhood": prop.neighborhood, "cover": cover, "version": prop.version,
         "has_location": prop.latitude is not None,
         "buyer": {"id": str(buyer.id), "name": buyer.name, "phone": buyer.phone} if buyer else None,
-        "closed_at": prop.closed_at,
+        "closed_at": prop.closed_at, "photos_reviewed": photos_reviewed,
     }
 
 
@@ -158,7 +159,7 @@ def full(prop: Property, photos: list[PropertyMedia], buyer: Lead | None) -> dic
         "built_area_m2": prop.built_area_m2, "land_area_m2": prop.land_area_m2, "amenities": prop.amenities,
         "address": prop.address, "show_exact_address": prop.show_exact_address,
         "location_reference": prop.location_reference, "latitude": prop.latitude, "longitude": prop.longitude,
-        "photos": [{"id": str(m.id), "url": m.url, "is_cover": m.is_cover} for m in photos],
+        "photos": [photo_json(m) for m in photos],
         "project_id": str(prop.project_id) if prop.project_id else None,
         "units": [unit_json(unit) for unit in units_of(prop)],
     })
@@ -170,13 +171,6 @@ def unit_json(unit: PropertyUnit) -> dict:
             "terrace_m2": unit.terrace_m2, "total_m2": unit.total_m2, "orientation": unit.orientation,
             "price": unit.price, "currency": unit.currency, "status": unit.status, "payment": unit.payment or [],
             "details": unit.details or {}}
-
-
-async def photos_of(session: AsyncSession, property_id: UUID) -> list[PropertyMedia]:
-    return list(await session.scalars(select(PropertyMedia).where(PropertyMedia.property_id == property_id,
-                                                                  PropertyMedia.kind == "photo")
-                                      .order_by(PropertyMedia.is_cover.desc(), PropertyMedia.sort_order,
-                                                PropertyMedia.created_at)))
 
 
 @router.get("/properties")
@@ -192,12 +186,21 @@ async def list_properties(status: str | None = None, q: str | None = None, tenan
                               Property.project_id.in_(select(Project.id).where(Project.tenant_id == tenant.id,
                                                                                Project.name.ilike(pattern)))))
     rows = list(await session.execute(stmt.order_by(Property.updated_at.desc())))
-    covers = {pid: url for pid, url in await session.execute(
-        select(PropertyMedia.property_id, PropertyMedia.url)
-        .where(PropertyMedia.property_id.in_([p.id for p, _ in rows]), PropertyMedia.kind == "photo")
-        .order_by(PropertyMedia.property_id, PropertyMedia.is_cover.desc(), PropertyMedia.sort_order)
-        .distinct(PropertyMedia.property_id))}
-    return [summary(prop, covers.get(prop.id), buyer) for prop, buyer in rows]
+    photos = await photo_sets.listing_photos(session, [p.id for p, _ in rows], hidden=True)
+    return [summary(prop, next((m.url for m in photos.get(prop.id, []) if not m.hidden), None), buyer,
+                    photo_sets.reviewed(reviewed_at(prop), photos[prop.id]) if photos.get(prop.id) else None)
+            for prop, buyer in rows]
+
+
+def reviewed_at(prop: Property) -> datetime | None:
+    """When the advisor last checked this listing's photos: its building's for a typology."""
+    project = project_of(prop)
+    return project.photos_reviewed_at if project else prop.photos_reviewed_at
+
+
+async def shown_photos(session: AsyncSession, prop: Property) -> list[PropertyMedia]:
+    """What clients see of this listing: its building's photos too, without the hidden ones."""
+    return (await photo_sets.listing_photos(session, [prop.id])).get(prop.id, [])
 
 
 @router.get("/properties/{property_id}")
@@ -205,7 +208,7 @@ async def property_detail(property_id: UUID, tenant: Tenant = Depends(current_te
                           session: AsyncSession = Depends(get_session)):
     prop = await get_property(session, tenant, property_id)
     buyer = await session.get(Lead, prop.buyer_lead_id) if prop.buyer_lead_id else None
-    return full(prop, await photos_of(session, prop.id), buyer)
+    return full(prop, await shown_photos(session, prop), buyer)
 
 
 async def check_project(session: AsyncSession, tenant: Tenant, project_id: UUID | None) -> None:
@@ -249,7 +252,7 @@ async def update_property(property_id: UUID, payload: PropertyUpdate, tenant: Te
     prop.version += 1
     await session.commit()
     buyer = await session.get(Lead, prop.buyer_lead_id) if prop.buyer_lead_id else None
-    return full(prop, await photos_of(session, prop.id), buyer)
+    return full(prop, await shown_photos(session, prop), buyer)
 
 
 @router.post("/properties/{property_id}/status")
@@ -279,7 +282,7 @@ async def change_status(property_id: UUID, payload: StatusChange, tenant: Tenant
     refresh_listing(session, prop, actor="panel")  # published again: available only while a unit is
     prop.version += 1
     await session.commit()
-    return full(prop, await photos_of(session, prop.id), buyer)
+    return full(prop, await shown_photos(session, prop), buyer)
 
 
 @router.delete("/properties/{property_id}", status_code=204)
@@ -407,7 +410,7 @@ async def units_changed(session: AsyncSession, prop: Property) -> dict:
     prop.version += 1
     await session.commit()
     buyer = await session.get(Lead, prop.buyer_lead_id) if prop.buyer_lead_id else None
-    return full(prop, await photos_of(session, prop.id), buyer)
+    return full(prop, await shown_photos(session, prop), buyer)
 
 
 @router.post("/properties/{property_id}/units", status_code=201)
@@ -456,32 +459,193 @@ async def remove_unit(property_id: UUID, unit_id: UUID, version: int, tenant: Te
 async def upload_photos(property_id: UUID, files: list[UploadFile] = File(...), tenant: Tenant = Depends(current_tenant),
                         session: AsyncSession = Depends(get_session)):
     prop = await get_property(session, tenant, property_id)
+    rejected = await add_uploads(session, files, prop.reference_code, await photos_of(session, prop.id),
+                                 prop.title, property_id=prop.id)
+    await session.commit()
+    return {"photos": [photo_json(m) for m in await photos_of(session, prop.id)], "rejected": rejected}
+
+
+@router.post("/projects/{project_id}/photos")
+async def upload_building_photos(project_id: UUID, files: list[UploadFile] = File(...),
+                                 tenant: Tenant = Depends(current_tenant), session: AsyncSession = Depends(get_session)):
+    """Photos of the building (its facade, its pool): every typology shows them."""
+    project = await project_of_tenant(session, tenant, project_id)
+    rejected = await add_uploads(session, files, building_code(project), await building_photos(session, project.id),
+                                 project.name, project_id=project.id)
+    await session.commit()
+    return {"photos": [photo_json(m) for m in await building_photos(session, project.id)], "rejected": rejected}
+
+
+async def add_uploads(session: AsyncSession, files: list[UploadFile], code: str, existing: list[PropertyMedia],
+                      alt: str, **owner) -> list[str]:
     if len(files) > MAX_PHOTOS_PER_UPLOAD:
         raise api_error(400, "too_many_files", f"Subí hasta {MAX_PHOTOS_PER_UPLOAD} fotos por vez")
-    existing = await photos_of(session, prop.id)
     order = max((m.sort_order for m in existing), default=0)
     rejected = []
     for upload in files:
-        saved = save_uploaded_photo(prop.reference_code, await upload.read())
+        saved = save_uploaded_photo(code, await upload.read())
         if saved is None:
             rejected.append(upload.filename)
             continue
         path, phash = saved
         order += 1
-        session.add(PropertyMedia(property_id=prop.id, kind="photo", url=f"/photos/{path.name}",
-                                  object_key=f"local/{path.name}", mime_type="image/jpeg", size_bytes=path.stat().st_size,
-                                  alt_text=prop.title, sort_order=order, is_cover=not existing and order == 1,
-                                  phash=phash))
+        session.add(PropertyMedia(**owner, kind="photo", url=f"/photos/{path.name}", object_key=f"local/{path.name}",
+                                  mime_type="image/jpeg", size_bytes=path.stat().st_size, alt_text=alt,
+                                  sort_order=order, is_cover=not existing and order == 1, phash=phash))
+    return rejected
+
+
+async def photos_of(session: AsyncSession, property_id: UUID) -> list[PropertyMedia]:
+    """A listing's own photos (not its building's), hidden ones included."""
+    return list(await session.scalars(select(PropertyMedia).where(PropertyMedia.property_id == property_id,
+                                                                  PropertyMedia.kind == "photo")
+                                      .order_by(PropertyMedia.is_cover.desc(), PropertyMedia.sort_order,
+                                                PropertyMedia.created_at)))
+
+
+async def building_photos(session: AsyncSession, project_id: UUID) -> list[PropertyMedia]:
+    return list(await session.scalars(select(PropertyMedia).where(PropertyMedia.project_id == project_id,
+                                                                  PropertyMedia.kind == "photo")
+                                      .order_by(PropertyMedia.is_cover.desc(), PropertyMedia.sort_order,
+                                                PropertyMedia.created_at)))
+
+
+async def section_of(session: AsyncSession, media: PropertyMedia) -> list[PropertyMedia]:
+    """The photos of the section this one is in: its listing's own, or its building's."""
+    if media.project_id:
+        return await building_photos(session, media.project_id)
+    return await photos_of(session, media.property_id)
+
+
+def photo_json(media: PropertyMedia, main: set | frozenset = frozenset()) -> dict:
+    return {"id": str(media.id), "url": media.url, "is_cover": media.is_cover, "featured": media.featured,
+            "hidden": media.hidden, "tags": media.tags or [], "main": media.id in main,
+            "what": (media.description or "")[:160]}
+
+
+@router.get("/properties/{property_id}/photo-sections")
+async def photo_sections(property_id: UUID, tenant: Tenant = Depends(current_tenant),
+                         session: AsyncSession = Depends(get_session)):
+    """Its photos by section, as the advisor checks them: the building's (when it has one), then each typology's;
+    with their sets, the ⭐ main ones (chosen, or the ones the code would use) and what is missing."""
+    prop = await get_property(session, tenant, property_id)
+    project = project_of(prop)
+    if project is None:
+        own = await photos_of(session, prop.id)
+        sections = [{"key": str(prop.id), "title": "Fotos", "code": prop.reference_code, "building": False,
+                     "photos": own}]
+        found = photo_sets.problems(own, prop.amenities or [])
+        when, name = prop.photos_reviewed_at, prop.title
+    else:
+        typologies = list(await session.scalars(select(Property).where(Property.project_id == project.id)
+                                                .order_by(Property.reference_code)))
+        building = await building_photos(session, project.id)
+        own = {p.id: await photos_of(session, p.id) for p in typologies}
+        sections = [{"key": photo_sets.BUILDING, "title": "Edificio", "code": None, "building": True,
+                     "photos": building}]
+        sections += [{"key": str(p.id), "title": p.typology or p.title, "code": p.reference_code, "building": False,
+                      "photos": own[p.id]} for p in typologies]
+        amenities = sorted({a for p in typologies for a in p.amenities or []})
+        found = photo_sets.problems(building + [m for photos in own.values() for m in photos], amenities, building,
+                                    [(p.typology or p.title, own[p.id]) for p in typologies])
+        when, name = project.photos_reviewed_at, project.name
+    every = [m for section in sections for m in section["photos"]]
+    for section in sections:
+        main = {m.id for m in photo_sets.main_photos(section["photos"], section["building"])}
+        section["photos"] = [photo_json(m, main) for m in photo_sets.in_order(section["photos"])]
+    return {"name": name, "project_id": str(project.id) if project else None, "sections": sections,
+            "problems": found, "reviewed": photo_sets.reviewed(when, every), "reviewed_at": when,
+            "sets": [{"key": key, "name": label} for key, label in photo_sets.SETS.items()],
+            "featured_max": photo_sets.FEATURED_MAX}
+
+
+class PhotoChange(BaseModel):
+    tags: list[str] | None = Field(default=None, max_length=6)
+    featured: bool | None = None
+    hidden: bool | None = None
+    section: str | None = None  # move it: "edificio", or the id of another typology of the same building
+
+
+@router.patch("/photos/{media_id}")
+async def change_photo(media_id: UUID, payload: PhotoChange, tenant: Tenant = Depends(current_tenant),
+                       session: AsyncSession = Depends(get_session)):
+    media = await media_of_tenant(session, tenant, media_id)
+    if payload.tags is not None:
+        unknown = [tag for tag in payload.tags if tag not in photo_sets.SETS]
+        if unknown:
+            raise api_error(422, "unknown_set", f"No existe el conjunto {unknown[0]}")
+        media.tags = list(dict.fromkeys(payload.tags))
+    if payload.section is not None:
+        await move_photo(session, tenant, media, payload.section)
+    if payload.hidden is not None:
+        media.hidden = payload.hidden
+        if media.hidden:
+            media.featured = False
+            await pass_cover(session, media)
+    if payload.featured:
+        others = [m for m in await section_of(session, media) if m.featured and m.id != media.id]
+        if len(others) >= photo_sets.FEATURED_MAX:
+            raise api_error(422, "too_many_featured", f"Ya hay {photo_sets.FEATURED_MAX} principales en esta sección: "
+                                                      "sacale la ⭐ a una primero")
+        media.featured, media.hidden = True, False
+    elif payload.featured is False:
+        media.featured = False
     await session.commit()
-    return {"photos": [{"id": str(m.id), "url": m.url, "is_cover": m.is_cover} for m in await photos_of(session, prop.id)],
-            "rejected": rejected}
+    return photo_json(media)
+
+
+async def move_photo(session: AsyncSession, tenant: Tenant, media: PropertyMedia, section: str) -> None:
+    """To its building, or to another typology of the same building."""
+    project_id = media.project_id or (await session.get(Property, media.property_id)).project_id
+    if project_id is None:
+        raise api_error(422, "no_building", "Esta propiedad no es parte de un edificio")
+    if section == photo_sets.BUILDING:
+        target = (project_id, None)
+    else:
+        try:
+            prop = await get_property(session, tenant, UUID(section))
+        except ValueError:
+            raise api_error(422, "bad_section", "Sección desconocida") from None
+        if prop.project_id != project_id:
+            raise api_error(422, "other_building", "Solo se mueve entre las secciones del mismo edificio")
+        target = (None, prop.id)
+    if (media.project_id, media.property_id) == target:
+        return
+    await pass_cover(session, media)
+    (media.project_id, media.property_id), media.is_cover, media.featured = target, False, False
+    await session.flush()
+    if not any(m.is_cover for m in await section_of(session, media)):
+        media.is_cover = True
+
+
+async def pass_cover(session: AsyncSession, media: PropertyMedia) -> None:
+    """A cover that leaves its section (moved, hidden, deleted) hands it to the next visible photo there."""
+    if not media.is_cover:
+        return
+    media.is_cover = False
+    following = next((m for m in photo_sets.in_order(await section_of(session, media))
+                      if m.id != media.id and not m.hidden), None)
+    if following is not None:
+        following.is_cover = True
+
+
+@router.post("/properties/{property_id}/photos/reviewed")
+async def photos_reviewed(property_id: UUID, tenant: Tenant = Depends(current_tenant),
+                          session: AsyncSession = Depends(get_session)):
+    """The advisor checked them: its building's for a typology."""
+    prop = await get_property(session, tenant, property_id)
+    owner = project_of(prop) or prop
+    owner.photos_reviewed_at = datetime.now(UTC)
+    await session.commit()
+    return await photo_sections(property_id, tenant, session)
 
 
 @router.post("/photos/{media_id}/cover")
 async def make_cover(media_id: UUID, tenant: Tenant = Depends(current_tenant), session: AsyncSession = Depends(get_session)):
     media = await media_of_tenant(session, tenant, media_id)
-    for other in await photos_of(session, media.property_id):
+    for other in await section_of(session, media):
         other.is_cover = other.id == media.id
+    media.hidden = False
     await session.commit()
     return {"ok": True}
 
@@ -490,19 +654,15 @@ async def make_cover(media_id: UUID, tenant: Tenant = Depends(current_tenant), s
 async def delete_photo(media_id: UUID, tenant: Tenant = Depends(current_tenant), session: AsyncSession = Depends(get_session)):
     media = await media_of_tenant(session, tenant, media_id)
     path = local_file(media.url)
-    was_cover, property_id = media.is_cover, media.property_id
+    await pass_cover(session, media)
     await session.delete(media)
-    await session.flush()
-    if was_cover and (remaining := await photos_of(session, property_id)):
-        remaining[0].is_cover = True
     await session.commit()
     if path:
         path.unlink(missing_ok=True)
 
 
 async def media_of_tenant(session: AsyncSession, tenant: Tenant, media_id: UUID) -> PropertyMedia:
-    media = await session.scalar(select(PropertyMedia).join(Property, Property.id == PropertyMedia.property_id)
-                                 .where(PropertyMedia.id == media_id, Property.tenant_id == tenant.id))
+    media = await session.scalar(photo_sets.of_tenant(tenant.id).where(PropertyMedia.id == media_id))
     if media is None:
         raise api_error(404, "photo_not_found", "Foto no encontrada")
     return media

@@ -63,12 +63,12 @@ async def test_mohammed_no_more_country_club_gets_the_other_zones_and_never_the_
     await talk(service, session, tenant, "a ver la imagen de Prop-002")
     zones = await talk(service, session, tenant, "no quiero mas country club que otras opciones de cuidades tenes")
 
-    assert sorted(codes(country.reply)) == COUNTRY
-    assert zones.plan == "panorama" and codes(zones.reply) == []
-    assert zones.reply.startswith("Tengo 11 opciones (propiedades en venta fuera de Paraná Country Club), en estas zonas:")
-    lines = zones.reply.splitlines()
+    assert sorted(codes(country.text)) == COUNTRY
+    assert zones.plan == "panorama" and codes(zones.text) == []
+    assert zones.text.startswith("Tengo 11 opciones (propiedades en venta fuera de Paraná Country Club), en estas zonas:")
+    lines = zones.text.splitlines()
     assert lines[1] == "1. Ciudad del Este (San José): 2, desde USD 44.100"
-    assert "Hernandarias: 1, USD 350.000" in zones.reply  # the same city, outside the club
+    assert "Hernandarias: 1, USD 350.000" in zones.text  # the same city, outside the club
     assert "Country" not in "\n".join(lines[1:])
     assert len([line for line in lines if line[:1].isdigit()]) == 10  # every zone with listings for sale
     context = llm.calls[2]["context"]
@@ -77,13 +77,13 @@ async def test_mohammed_no_more_country_club_gets_the_other_zones_and_never_the_
 
     picked = await talk(service, session, tenant, "1")  # a plain number picks the zone, no AI
     assert len(llm.calls) == 3 and picked.plan == "resultados"
-    assert sorted(codes(picked.reply)) == ["PROP-003", "PROP-004"]
-    assert "Encontré 2 opciones (propiedades en venta en Ciudad del Este)" in picked.reply
+    assert sorted(codes(picked.text)) == ["PROP-003", "PROP-004"]
+    assert "Encontré 2 opciones (propiedades en venta en Ciudad del Este)" in picked.text
 
     photos = await talk(service, session, tenant, "Mostrame fotos del prop 002.")  # asked by its code: shown, with a reminder
     again = await talk(service, session, tenant, "contame de la PROP-002")
-    assert photos.reply.endswith(replies.AVOIDED_ZONE.format(code="PROP-002", zone="Paraná Country Club"))
-    assert again.plan == "detalle" and "Ojo" not in again.reply  # reminded once, not every message
+    assert photos.text.endswith(replies.AVOIDED_ZONE.format(code="PROP-002", zone="Paraná Country Club"))
+    assert again.plan == "detalle" and "Ojo" not in again.text  # reminded once, not every message
 
 
 async def test_ruling_out_a_zone_keeps_listings_without_a_neighborhood_and_counts_the_real_total(session, tenant, maps, redis):
@@ -95,8 +95,8 @@ async def test_ruling_out_a_zone_keeps_listings_without_a_neighborhood_and_count
     result = await talk(service, session, tenant, "no quiero más country club, mostrame otras")
 
     # "country club" said in general: every gated community is ruled out, and it is said that way.
-    assert "Encontré 11 opciones (propiedades en venta fuera de barrios cerrados). Te muestro las primeras 3" in result.reply
-    assert set(codes(result.reply)).isdisjoint(COUNTRY)
+    assert "Encontré 11 opciones (propiedades en venta fuera de barrios cerrados). Te muestro las primeras 3" in result.text
+    assert set(codes(result.text)).isdisjoint(COUNTRY)
     state = await service.history.state("telegram", "555")
     assert set(state.listed) == set(FOR_SALE) - set(COUNTRY) and state.total == 11
     assert state.filters.neighborhoods == [] and state.filters.exclude_zones == ["country club"]
@@ -113,10 +113,10 @@ async def test_all_listings_for_sale_are_counted_even_beyond_the_ones_kept(sessi
     second = await talk(service, session, tenant, "más")
     third = await talk(service, session, tenant, "otras")
 
-    assert "Encontré 13 opciones (propiedades en venta). Te muestro las primeras 3" in first.reply
-    assert unsigned(first.reply).endswith("o te digo en qué zonas están las 13.")  # no zone yet: offer an overview
-    assert len(codes(second.reply)) == 3
-    assert third.reply == replies.MORE_THAN_LISTED.format(shown=6, total=13)
+    assert "Encontré 13 opciones (propiedades en venta). Te muestro las primeras 3" in first.text
+    assert unsigned(first.text).endswith("o te digo en qué zonas están las 13.")  # no zone yet: offer an overview
+    assert len(codes(second.text)) == 3
+    assert third.text == replies.MORE_THAN_LISTED.format(shown=6, total=13)
 
 
 async def test_a_broad_search_offers_the_zones_and_a_yes_shows_them(session, tenant, maps, redis):
@@ -128,7 +128,7 @@ async def test_a_broad_search_offers_the_zones_and_a_yes_shows_them(session, ten
     result = await talk(service, session, tenant, "sí")
 
     assert result.plan == "panorama" and len(llm.calls) == 1
-    assert result.reply.startswith("Tengo 6 opciones (casas en venta), en estas zonas:\n1. Hernandarias "
+    assert result.text.startswith("Tengo 6 opciones (casas en venta), en estas zonas:\n1. Hernandarias "
                                    "(Paraná Country Club): 2, desde USD 790.000")
 
 
@@ -166,8 +166,8 @@ async def test_a_type_ruled_out_is_not_listed(session, tenant, maps, redis):
     llm = ScriptedLLM({"intent": "buscar", "filtros": {"cities": ["Asunción", "Ciudad del Este"],
                                                        "exclude_property_types": ["departamento"]}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "en Asunción o CDE, que no sea departamento")
-    assert codes(result.reply) == ["PROP-003"]
-    assert "(propiedades en Asunción o Ciudad del Este, que no sean departamentos)" in result.reply
+    assert codes(result.text) == ["PROP-003"]
+    assert "(propiedades en Asunción o Ciudad del Este, que no sean departamentos)" in result.text
 
 
 async def test_nothing_outside_what_was_ruled_out_says_so_and_offers_it(session, tenant, maps, redis):
@@ -187,9 +187,9 @@ async def test_nothing_outside_what_was_ruled_out_says_so_and_offers_it(session,
 
     assert only_there.plan == "solo_en_descartadas"
     assert ("Por ahora no tengo casas en venta en Hernandarias fuera de Paraná Country Club. Con esa búsqueda solo "
-            "tengo 2 opciones en lo que me dijiste que no querías (Paraná Country Club)") in only_there.reply
-    assert replies.OFFER_AGENT not in only_there.reply  # one question at a time
-    assert sorted(codes(shown.reply)) == COUNTRY and len(llm.calls) == 2
+            "tengo 2 opciones en lo que me dijiste que no querías (Paraná Country Club)") in only_there.text
+    assert replies.OFFER_AGENT not in only_there.text  # one question at a time
+    assert sorted(codes(shown.text)) == COUNTRY and len(llm.calls) == 2
     assert (await service.history.state("telegram", "555")).filters.exclude_zones == []
 
 
@@ -204,10 +204,11 @@ async def test_alternatives_in_the_area_also_mention_matches_in_what_was_ruled_o
 
     result = await talk(service, session, tenant, "casas en Hernandarias")
 
-    assert result.plan == "alternativas" and codes(result.reply) == ["DEMO-009"]  # the land in the same city
-    assert result.reply.endswith(replies.ALSO_EXCLUDED.format(names="Paraná Country Club", options="2 opciones"))
+    assert result.plan == "alternativas" and codes(result.text) == ["DEMO-009"]  # the land in the same city
+    # Said after the results, before their question.
+    assert result.closing.startswith(replies.ALSO_EXCLUDED.format(names="Paraná Country Club", options="2 opciones"))
     shown = await talk(service, session, tenant, "sí")
-    assert sorted(codes(shown.reply)) == COUNTRY
+    assert sorted(codes(shown.text)) == COUNTRY
 
 
 async def test_what_was_ruled_out_is_saved_and_remembered_when_the_client_comes_back(session, tenant, maps, redis):
@@ -224,7 +225,7 @@ async def test_what_was_ruled_out_is_saved_and_remembered_when_the_client_comes_
 
     back = await talk(service, session, tenant, "hola")
 
-    assert "buscabas propiedades en venta fuera de Paraná Country Club." in back.reply
+    assert "buscabas propiedades en venta fuera de Paraná Country Club." in back.text
 
 
 # ---------- Overview by type and by price ----------
@@ -238,9 +239,9 @@ async def test_overview_by_type_and_by_price_add_up_the_inventory(session, tenan
     kinds = await talk(service, session, tenant, "¿qué tipo de propiedades tienen en venta?")
     prices = await talk(service, session, tenant, "¿y qué precios manejan en general?")
 
-    assert first_reply(kinds.reply).splitlines()[:3] == ["Tengo 13 opciones (propiedades en venta):",
+    assert first_reply(kinds.text).splitlines()[:3] == ["Tengo 13 opciones (propiedades en venta):",
                                             "• Casas: 6, desde USD 120.000", "• Terrenos: 3, desde USD 45.000"]
-    assert prices.reply.splitlines()[1:3] == ["• En venta: 13 opciones, de USD 44.100 a USD 1.200.000",
+    assert prices.text.splitlines()[1:3] == ["• En venta: 13 opciones, de USD 44.100 a USD 1.200.000",
                                               "• En alquiler: 1 opción, Gs. 6.500.000 por mes"]
 
 
@@ -248,7 +249,7 @@ async def test_overview_inside_a_city_lists_its_neighborhoods(session, tenant, m
     await seed_inventory(session, tenant)
     llm = ScriptedLLM({"intent": "panorama", "resumen_por": "zona", "filtros": {"cities": ["Asunción"]}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "¿en qué barrios de Asunción tenés?")
-    assert result.reply.splitlines()[1:3] == ["1. Carmelitas: 1 en alquiler (Gs. 6.500.000 / mes)",
+    assert result.text.splitlines()[1:3] == ["1. Carmelitas: 1 en alquiler (Gs. 6.500.000 / mes)",
                                               "2. Villa Morra: 1 en venta (USD 160.000)"]
 
 
@@ -260,9 +261,9 @@ async def test_overview_with_one_zone_offers_to_show_them_and_a_yes_lists_them(s
     zones = await talk(service, session, tenant, "¿dónde tienen alquileres?")
     shown = await talk(service, session, tenant, "dale")
 
-    assert first_reply(zones.reply) == ("Tengo 1 opción (propiedades en alquiler), en Asunción (Carmelitas): Gs. 6.500.000 / mes. "
+    assert first_reply(zones.text) == ("Tengo 1 opción (propiedades en alquiler), en Asunción (Carmelitas): Gs. 6.500.000 / mes. "
                            "¿Querés que te la muestre?")
-    assert codes(shown.reply) == ["DEMO-008"]
+    assert codes(shown.text) == ["DEMO-008"]
 
 
 # ---------- Order and robustness ----------
@@ -272,15 +273,15 @@ async def test_cheapest_first_when_asked(session, tenant, maps, redis):
     llm = ScriptedLLM({"intent": "buscar", "filtros": {"operation": "venta", "property_types": ["casa"],
                                                        "sort": "precio_menor"}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "¿cuál es la casa más barata que tenés?")
-    assert codes(result.reply) == ["DEMO-005", "DEMO-007", "DEMO-001"]
-    assert "Te muestro las primeras 3, de la más barata a la más cara:" in result.reply
+    assert codes(result.text) == ["DEMO-005", "DEMO-007", "DEMO-001"]
+    assert "Te muestro las primeras 3, de la más barata a la más cara:" in result.text
 
 
 async def test_a_neighborhood_filed_as_a_city_is_still_found(session, tenant, maps, redis):
     await seed_inventory(session, tenant)
     llm = ScriptedLLM({"intent": "buscar", "filtros": {"cities": ["Villa Morra"]}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "algo en Villa Morra")
-    assert codes(result.reply) == ["DEMO-004"]
+    assert codes(result.text) == ["DEMO-004"]
 
 
 # ---------- Relative requests: computed from what the client was looking at ----------
@@ -295,10 +296,10 @@ async def test_something_cheaper_is_under_the_cheapest_listing_shown(session, te
 
     cheaper = await talk(service, session, tenant, "¿no tenés algo más barato?")
 
-    assert sorted(codes(shown.reply)) == ["PROP-001", "PROP-002", "PROP-003"]
+    assert sorted(codes(shown.text)) == ["PROP-001", "PROP-002", "PROP-003"]
     # No house there under USD 550.000: said, and what the area does have under other criteria is offered.
-    assert cheaper.plan == "alternativas" and sorted(codes(cheaper.reply)) == ["DEMO-009", "PROP-004"]
-    assert "No encontré casas en venta en Hernandarias o Ciudad del Este, de menos de USD 550.000" in cheaper.reply
+    assert cheaper.plan == "alternativas" and sorted(codes(cheaper.text)) == ["DEMO-009", "PROP-004"]
+    assert "No encontré casas en venta en Hernandarias o Ciudad del Este, de menos de USD 550.000" in cheaper.text
     assert "550" not in json.dumps(llm.calls[1]["context"])  # the AI never saw a price
 
 
@@ -321,7 +322,7 @@ async def test_more_bedrooms_than_the_listing_being_discussed(session, tenant, m
 
     result = await talk(service, session, tenant, "me gusta pero necesito una casa con más piezas")
 
-    assert codes(result.reply) == ["DEMO-001"] and "con 4 dormitorios o más" in result.reply
+    assert codes(result.text) == ["DEMO-001"] and "con 4 dormitorios o más" in result.text
 
 
 # ---------- Discarding a listing ----------
@@ -332,13 +333,13 @@ async def test_a_discarded_listing_is_not_offered_again(session, tenant, maps, r
     llm = ScriptedLLM(search, {"intent": "descartar", "posicion": 1}, search)
     service = make_service(llm, maps, redis)
     first = await talk(service, session, tenant, "qué tenés en CDE")
-    top = codes(first.reply)[0]
+    top = codes(first.text)[0]
 
     gone = await talk(service, session, tenant, "la primera no me gusta")
     again = await talk(service, session, tenant, "a ver de nuevo CDE")
 
-    assert gone.plan == "descartada" and f"({top})" in gone.reply
-    assert top not in codes(again.reply) and len(codes(again.reply)) == 1
+    assert gone.plan == "descartada" and f"({top})" in gone.text
+    assert top not in codes(again.text) and len(codes(again.text)) == 1
 
 
 async def test_which_one_remembers_what_it_was_for(session, tenant, maps, redis):
@@ -353,7 +354,7 @@ async def test_which_one_remembers_what_it_was_for(session, tenant, maps, redis)
 
     assert which.plan == "elegir_propiedad" and len(llm.calls) == 2
     assert second.intent == "fotos" and second.plan == "sin_fotos"  # no photo files in the tests
-    assert f"({codes(listed.reply)[1]})" in second.reply
+    assert f"({codes(listed.text)[1]})" in second.text
 
 
 # ---------- Sizes, bathrooms, amenities, currencies ----------
@@ -377,9 +378,9 @@ async def test_land_size_bathrooms_and_amenities_in_other_words(session, tenant,
     strict = await talk(service, session, tenant, "casa en Luque, terreno de 500 m2, 2 baños, con pileta y garage")
     relaxed = await talk(service, session, tenant, "el tamaño y los baños no importan")
 
-    assert codes(strict.reply) == ["DEMO-020"]
-    assert "con 2 baños o más, con terreno de 500 m² o más, con pileta y garage" in strict.reply
-    assert sorted(codes(relaxed.reply)) == ["DEMO-020", "DEMO-021"]  # DEMO-021 has a parking space, no "cochera" word
+    assert codes(strict.text) == ["DEMO-020"]
+    assert "con 2 baños o más, con terreno de 500 m² o más, con pileta y garage" in strict.text
+    assert sorted(codes(relaxed.text)) == ["DEMO-020", "DEMO-021"]  # DEMO-021 has a parking space, no "cochera" word
 
 
 async def test_a_budget_in_guaranies_for_listings_in_dollars_asks_for_dollars(session, tenant, maps, redis):
@@ -388,7 +389,7 @@ async def test_a_budget_in_guaranies_for_listings_in_dollars_asks_for_dollars(se
                                                        "max_price": 1_000_000_000, "currency": "PYG"}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "casa hasta 1000 millones")
     assert result.plan == "otra_moneda"
-    assert "Las que coinciden con lo demás están publicadas en dólares (6 opciones)" in result.reply
+    assert "Las que coinciden con lo demás están publicadas en dólares (6 opciones)" in result.text
 
 
 async def test_with_an_exchange_rate_a_budget_in_guaranies_also_finds_dollar_listings(session, tenant, maps, redis,
@@ -399,5 +400,5 @@ async def test_with_an_exchange_rate_a_budget_in_guaranies_also_finds_dollar_lis
     llm = ScriptedLLM({"intent": "buscar", "filtros": {"operation": "venta", "property_types": ["casa"],
                                                        "max_price": 1_000_000_000, "currency": "PYG"}})
     result = await talk(make_service(llm, maps, redis), session, tenant, "casa hasta 1000 millones")
-    assert codes(result.reply) == ["DEMO-005"]  # USD 120.000 = Gs. 960.000.000
-    assert "hasta Gs. 1.000.000.000 (unos USD 125.000)" in result.reply
+    assert codes(result.text) == ["DEMO-005"]  # USD 120.000 = Gs. 960.000.000
+    assert "hasta Gs. 1.000.000.000 (unos USD 125.000)" in result.text

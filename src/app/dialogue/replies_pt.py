@@ -65,7 +65,8 @@ OPINION_TO_AGENT = ("Não posso dar uma opinião sobre isso, mas um corretor que
                     "passei sua consulta e ele vai te escrever por aqui.")
 BOT_IDENTITY = ("Sou o assistente virtual da {agency}: te ajudo a buscar imóveis, envio fotos e informações e agendo "
                 "visitas. Se preferir falar com uma pessoa, é só dizer que te passo para um corretor.")
-WEBSITE = "Todos os nossos imóveis publicados estão em {url}."
+WEBSITE = ("Aqui está todo o catálogo: {url} ✨\n\nOlhe com calma e, se algum te interessar, me diga qual e te passo "
+           "o preço, mais fotos ou marcamos uma visita.")
 ASK_ADVISOR_QUESTION = "Quer que eu pergunte a um corretor?"
 DISCARDED_ALL = "Pronto, não vou te oferecer essas {count} opções de novo."
 COMPARE_FOOTER = ("Se me disser o que é mais importante para você (preço, tamanho ou região), te mostro os que mais "
@@ -206,7 +207,7 @@ PHOTO_NOT_OURS = ("Esse imóvel não está publicado por nós. Me conta o que vo
                   "região e orçamento) e te busco opções.")
 PHOTO_SIMILAR = ("Esse imóvel não está publicado por nós, mas tenho estes parecidos:\n{lines}\n"
                  "Quer ver fotos ou mais informações de algum?")
-HELLO_AGAIN = "Oi! Estou aqui. Como posso te ajudar?"
+HELLO_AGAIN = "Oi! 😊 Estou aqui para o que você precisar. Como posso te ajudar?"
 YOUR_SEARCH = "sua busca"
 EVERYTHING_PUBLISHED = "imóveis publicados"
 SIMILAR_INTRO = "Parecidos com {title} ({code}), {search}:"
@@ -223,20 +224,15 @@ def name_suffix(name: str | None) -> str:
 
 
 def greeting(name: str | None, returning: bool = False) -> str:
-    return f"Oi de novo{name_suffix(name)}! " if returning else f"Oi{name_suffix(name)}! "
-
-
-def welcome(name: str | None) -> str:
-    return (f"Oi{name_suffix(name)}! Como posso te ajudar? Me conta o que você procura (comprar, alugar ou investir, região "
-            f"e orçamento) e te mostro opções. Todos os imóveis estão em {settings.public_website_url}")
+    return f"Oi de novo{name_suffix(name)}! 😊 Que alegria falar com você de novo! " if returning else \
+        f"Oi{name_suffix(name)}! "
 
 
 def first_contact(name: str | None, from_web: bool = False) -> str:
     where = " pelo site" if from_web else ""
     return (f"Oi{name_suffix(name)}! Obrigado por entrar em contato{where} ✨ Vai ser um prazer te ajudar na sua consulta "
             "imobiliária.\n\nSe você procura um imóvel, me conta o que tem em mente (região, orçamento, para morar ou "
-            "investir) e te mostro opções. Se quiser que eu venda o seu imóvel ou projeto, me manda as informações ou o "
-            "material em PDF e logo te respondo.")
+            "investir) e te mostro opções. Se quiser vender o seu, me manda todas as informações e logo te respondo.")
 
 
 def signature(with_website: bool) -> str:
@@ -487,7 +483,7 @@ def _units_left(item: dict) -> str | None:
         return None
     floors = units.get("pisos")
     where = f" (andar{'es' if floors and (',' in floors or 'al' in floors) else ''} {floors})" if floors else ""
-    return f"🔑 Restam **{_count(left, 'unidade', 'unidades')}**{where}"
+    return f"🔑 {'Resta' if left == 1 else 'Restam'} **{_count(left, 'unidade', 'unidades')}**{where}"
 
 
 def card_lines(item: dict) -> list[str]:
@@ -594,23 +590,32 @@ def introduce_back(item: dict, name: str | None, returning: dict | None) -> str:
 
 
 def welcome_back(name: str | None, facts: dict, search: str | None) -> str:
-    text = f"Oi de novo{name_suffix(name)}!"
+    text = f"Oi de novo{name_suffix(name)}! 😊 Que alegria falar com você de novo!"
     seen = facts.get("propiedades_vistas", [])
-    if search:
-        text += f" Da última vez ({facts['ultima_vez']}) você procurava {search}."
-    elif seen:
-        text += f" Da última vez ({facts['ultima_vez']}) você viu {seen[0]['titulo']} ({seen[0]['codigo']})."
+    available = [item for item in seen if item["disponible"] and item.get("mirada")]  # one they opened
     gone = [item for item in seen if not item["disponible"]]
+    if available:
+        item = available[0]
+        text += (f"\n\nDa última vez ({facts['ultima_vez']}) você ficou vendo **{item['titulo']}** ({item['codigo']}). "
+                 "Quer que a gente continue com esse?")
+    elif search:
+        text += f"\n\nDa última vez ({facts['ultima_vez']}) você procurava {search}. Seguimos com isso?"
     if gone:
-        text += " " + " ".join(f"{item['titulo']} ({item['codigo']}) não está mais disponível." for item in gone[:2])
+        text += "\n\n" + " ".join(f"{item['titulo']} ({item['codigo']}) não está mais disponível." for item in gone[:2])
     for visit in facts.get("visitas_pendientes", [])[:2]:
         state = "confirmada" if visit["confirmada"] else "aguardando confirmação"
-        text += f" Você tem uma visita a {visit['titulo']} ({visit['codigo']}) marcada para {visit['cuando']} ({state})."
-    return text + " Ainda procura isso ou posso te ajudar com outra coisa?"
+        text += f"\n\nVocê tem uma visita a {visit['titulo']} ({visit['codigo']}) marcada para {visit['cuando']} ({state})."
+    url = settings.public_website_url
+    text += (f"\n\nSe preferir ver outra coisa, aqui está todo o catálogo: {url}" if available or search else
+             f"\n\nAqui está todo o catálogo, se quiser dar uma olhada: {url}")
+    helper = f"{settings.advisor_short_name} está" if settings.advisor_short_name else "Estou"
+    return text + f"\n\n{helper} à disposição para te ajudar no que precisar ✨"
 
 
-def which_property(items: list[tuple[str, str]]) -> str:
-    lines = "\n".join(f"{number}. {code} – {title}" for number, (code, title) in enumerate(items, start=1))
+def which_property(items: list[tuple[str | None, str]]) -> str:
+    """`items`: (code, title); a building has no code of its own."""
+    lines = "\n".join(f"{number}. {code} – {title}" if code else f"{number}. {title}"
+                      for number, (code, title) in enumerate(items, start=1))
     return f"De qual você está falando?\n{lines}\nMe diga o número ou o código."
 
 
@@ -751,3 +756,136 @@ def overview(result, search: str | None) -> str:
 
 def zones_list(labels: list[str]) -> str:
     return "\n".join(f"{number}. {label}" for number, label in enumerate(labels, start=1))
+
+
+# ---------- results as messages: each option its own message, its photos with its card (dialogue/cards.py) ----------
+
+def _and(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " e " + words[-1]
+
+
+def building_rooms(item: dict) -> str | None:
+    rooms = item.get("dormitorios", [])
+    parts = ["studios"] if 0 in rooms else []
+    if numbers := [str(n) for n in rooms if n]:
+        parts.append(_and(numbers) + (" quarto" if numbers == ["1"] else " quartos"))
+    parts += [TYPE_PLURAL[kind] for kind in item.get("tipos", []) if kind not in ("departamento", "duplex")]
+    if not parts:
+        return None
+    text = ", ".join(parts)
+    return text[:1].upper() + text[1:]
+
+
+def _amenities_line(item: dict) -> str | None:
+    amenities = [amenity(a) for a in item.get("comodidades", []) if "aparte" not in a]
+    if not amenities:
+        return None
+    shown = ", ".join(amenities[:SHOWN_AMENITIES])
+    return f"✨ {shown[:1].upper()}{shown[1:]}" + (" e mais" if len(amenities) > SHOWN_AMENITIES else "")
+
+
+def _place_line(item: dict) -> str | None:
+    place = item.get("direccion") or _location(item)
+    parts = [part for part in (place, *item.get("distancias", [])) if part]
+    return "📍 " + " · ".join(parts) if parts else None
+
+
+def building_lines(item: dict, number: int | None = None, opened: bool = False) -> str:
+    name = f"**{item['edificio']}**"
+    head = f"{number}. {name}" if number else name
+    if opened and item.get("desarrolladora"):
+        head += f", da {item['desarrolladora']}"
+    lines = [head, _price_line(item)]
+    if rooms := building_rooms(item):
+        lines.append(f"🏠 {rooms}" + (f" · **{item['superficies']}**" if item.get("superficies") else ""))
+    lines += [_place_line(item)]
+    if opened and item.get("obra"):
+        lines.append(f"🏗️ Obra: {item['obra']}")
+    if opened and item.get("plan_de_pago"):
+        lines.append("💳 Com plano de pagamento em parcelas")
+    if item.get("unidades_disponibles"):
+        left = item["unidades_disponibles"]
+        lines.append(f"🔑 {'Resta' if left == 1 else 'Restam'} **{_count(left, 'unidade', 'unidades')}**")
+    lines.append(_amenities_line(item))
+    return "\n".join(line for line in lines if line)
+
+
+def listing_option(number: int, item: dict) -> str:
+    place = _place_line(item)
+    lines = [f"{number}. **{item['titulo']}** ({item['codigo']})", _price_line(item), _size_line(item), place,
+             _units_left(item), _amenities_line(item)]
+    return "\n".join(line for line in lines if line)
+
+
+def typology_card(number: int, item: dict, building_name: str) -> str:
+    title = item["titulo"].replace(f" en {building_name}", "")
+    price = item["precio"][:1].upper() + item["precio"][1:]
+    lines = [f"{number}. **{title}** ({item['codigo']})", f"💰 **{price}**", _size_line(item), _units_left(item)]
+    return "\n".join(line for line in lines if line)
+
+
+def results_intro(total: int, shown: int, search: str, start: int = 1, sort: str | None = None,
+                  buildings: bool = False) -> str:
+    one, many = ("prédio", "prédios") if buildings else ("opção", "opções")
+    order = f", {SORTED[sort]}" if sort in SORTED and total > 1 and not buildings else ""
+    if start > 1:
+        return "Estes são mais prédios:" if buildings else "Estas são mais opções:"
+    if total == 1:
+        return f"Encontrei 1 {one} ({search}):"
+    if total <= shown:
+        return f"Encontrei {total} {many} ({search}){order}:"
+    first = "os primeiros" if buildings else "as primeiras"
+    return f"Encontrei {total} {many} ({search}). Te mostro {first} {shown}{order}:"
+
+
+def results_closing(left: int, total: int, buildings: bool, offer_zones: bool = False) -> str:
+    text = ("Qual te interessa? Me diga o número e te mostro o que ele tem, com fotos e a localização." if buildings
+            else "Quer ver fotos ou mais informações de alguma, ou agendamos uma visita? Me diga o número.")
+    if offer_zones:
+        return text + f" Se quiser ver outras, diga «ver mais», ou te digo em quais regiões estão as {total}."
+    if left:
+        text += f" Tem mais {left}: quer ver mais?"
+    return text
+
+
+BUILDING_INTRO = "Te mostro **{name}**:"
+OTHER_RESULTS = "Essas são todas as opções de **{name}**. Estas são outras da sua busca:"
+
+
+def building_closing(left: int) -> str:
+    text = "Quer fotos ou mais informações de alguma, ou agendamos uma visita? Me diga o número."
+    if left == 1:
+        return text + " Tem mais 1 opção: quer ver?"
+    return text + (f" Tem mais {left} opções: quer ver?" if left else "")
+
+
+SET_NAMES = {"fachada": "a fachada", "piscina": "a piscina", "quincho": "a área de churrasqueira",
+             "amenities": "as áreas comuns", "vista": "a vista", "balcón": "a sacada", "patio": "o pátio",
+             "jardín": "o jardim", "living": "a sala", "comedor": "a sala de jantar", "cocina": "a cozinha",
+             "dormitorio": "os quartos", "baño": "os banheiros", "plano": "as plantas", "otro": "o resto"}
+BUILDING_PHOTOS = "Aqui estão as fotos de **{name}**."
+PHOTOS_OF = "Aqui estão as fotos {of_what} de **{name}**."
+NO_PHOTOS_OF = ("Ainda não tenho fotos {of_what} de **{name}**, embora a ficha diga que tem. Quer que eu peça para "
+                "{advisor} te enviar?")
+NOT_IN_LISTING = "Na ficha de **{name}** não consta {what}, então não tenho fotos. Quer que eu pergunte para {advisor}?"
+NO_PHOTOS_OF_ROOM = "Ainda não tenho fotos {of_what} de **{name}**. Quer que eu peça para {advisor} te enviar?"
+
+
+def set_names(sets: list[str]) -> str:
+    return _and([SET_NAMES[key] for key in sets])
+
+
+def of_sets(sets: list[str]) -> str:
+    """ "da piscina", "dos quartos" """
+    return "d" + set_names(sets)
+
+
+MORE_OF_BUILDING = "Estas são mais opções de **{name}**:"
+OTHERS_LEFT = " Sua busca tem mais {count} opções: quer ver?"
+OTHER_LEFT = " Sua busca tem mais 1 opção: quer ver?"
+DISCARDED_BUILDING = "Pronto, não te ofereço mais **{name}**."
+ALTERNATIVES_INTRO = "Não encontrei {search}, mas nessa região tenho:"
+ONLY_EN_POZO = "Com entrega imediata não tenho {search}: o que tenho está na planta (ainda em obra)."
+ALTERNATIVES_CLOSING = "Alguma te interessa, ou mudamos algum critério?"
+PHOTO_SIMILAR_INTRO = "Esse imóvel não está publicado por nós, mas tenho estes parecidos:"
+PHOTO_SIMILAR_CLOSING = "Quer ver fotos ou mais informações de algum? Me diga o número."
