@@ -14,6 +14,7 @@ secrets/
 
 # Real listing photos uploaded in the panel stay out of git
 src/app/web/photos/PROP-*
+src/app/web/photos/EDIF-*
 
 # Database + photo backups (clients' chats and phone numbers): never commit
 backups/

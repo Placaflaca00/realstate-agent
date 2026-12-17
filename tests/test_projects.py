@@ -334,3 +334,33 @@ def test_the_readers_exam_fails_on_any_unit_that_differs():
     assert right["right"] == 3 and wrong["right"] == 0
     assert wrong["wrong"] == {"precio": [("101", 25530, 85100)], "m2": [("102", 53.3, 52.3)], "estado": [],
                               "faltan": ["103"], "sobran": ["104"]}
+
+
+def test_an_excel_inventory_is_read_row_by_row_and_parking_stays_out(tmp_path):
+    import openpyxl
+    import price_lists
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["TORRE DE PRUEBA"])
+    sheet.append(list(price_lists.MODENA_HEADER))
+    sheet.append(["6A", "Monoambiente", 6, 37.5, "Libre", 61234.56, 15308.64, 1275.72])
+    sheet.append(["6B", "Monoambiente", 6, 37.5, "VENDIDO", None, 0, 0])
+    sheet.append(["6C", "1 Dormitorio", 6, 51, "RESERVADO", None, 0, 0])
+    sheet.append([None])
+    sheet.append(["E1", "Cochera auto", "PB", 12.5, "Libre", 9000, 2250, 187.5])
+    sheet.append(["B1", "Baulera A", None, 5, "Libre", 4000, 1000, 83.33])
+    book.save(tmp_path / "inventario.xlsx")
+
+    units = price_lists.modena(tmp_path / "inventario.xlsx")
+    assert [(u["code"], u["floor"], u["typology"], u["area_m2"], u["price"], u["status"]) for u in units] == [
+        ("6A", 6, "Monoambiente", 37.5, 61235, "disponible"), ("6B", 6, "Monoambiente", 37.5, None, "vendida"),
+        ("6C", 6, "1 Dormitorio", 51.0, None, "reservada")]
+    assert units[0]["payment"] == [{"concepto": "entrega", "monto": 15309, "cantidad": 1},
+                                   {"concepto": "cuotas", "monto": 1276, "cantidad": 36}]
+    assert units[1]["payment"] == units[2]["payment"] == []
+
+    sheet["H2"] = "Cuotas (48)"  # a new plan: the reader says so instead of reading it wrong
+    book.save(tmp_path / "inventario.xlsx")
+    with pytest.raises(ValueError, match="columnas"):
+        price_lists.modena(tmp_path / "inventario.xlsx")

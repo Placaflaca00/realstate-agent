@@ -268,7 +268,7 @@ With Groq's free plan (about 8,000 tokens per minute) several people chatting at
   - **Proyectos** in the listings toolbar: projects with their typologies, and the project editor;
   - in a typology's editor, the project and the units table: status changed per row, and each unit edited in its own dialog. Price and m² come from the units.
 - Loading a developer's price list: `PYTHONPATH=src uv run --extra import python scripts/import_project.py OficialData/proyectos.json [--dry-run] [--publish] [--texts] [--only "<project>"]`.
-  - The spec (in the git-ignored `OficialData/`, next to the PDFs) has each project's texts, location, photos (with crops for brochure pages), and the reader of its list (`scripts/price_lists.py`: `lapachos`, `tower47`, `boqueron`).
+  - The spec (in the git-ignored `OficialData/`, next to the PDFs) has each project's texts, location, photos (with crops for brochure pages), and the reader of its list (`scripts/price_lists.py`: `lapachos`, `tower47`, `boqueron` for PDFs; `modena` for an Excel inventory, whose parking and storage rows stay out: they go in the spec's extras).
   - Run it again with each new list: units are matched by code, changed prices go to the unit's history, units missing from the list are marked sold, and texts and photos are written only when a typology is created (`--texts` rewrites them).
   - New typologies wait as "borrador" unless `--publish` is passed.
 - The price list reader's exam: `PYTHONPATH=src uv run --extra import python scripts/brochure_eval.py [--only "<project>"] [--add "<project>"]`.

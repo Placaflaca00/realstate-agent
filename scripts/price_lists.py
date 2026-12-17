@@ -170,7 +170,41 @@ def boqueron(pdf: Path) -> list[dict]:
     return units
 
 
-READERS = {"lapachos": lapachos, "tower47": tower47, "boqueron": boqueron}
+# ---------- Módena (GEXA): an Excel inventory, one row per unit; parking and storage are sold apart ----------
+
+MODENA_STATUS = {"libre": "disponible", "reservado": "reservada", "vendido": "vendida"}
+MODENA_TYPES = ("Monoambiente", "1 Dormitorio", "2 Dormitorios")
+MODENA_HEADER = ("Unidad", "Tipología", "Piso", "m2 propios", "Estado", "Precio de lista", "Entrega 25%", "Cuotas (36)")
+MODENA_INSTALMENTS = 36
+
+
+def modena(xlsx: Path) -> list[dict]:
+    """Columns: unit, typology, floor, m² propios, status, list price, down payment 25%, 36 instalments. Only the
+    apartments: the parking spaces and storage rooms below them are the spec's extras. A sold or reserved unit has no
+    price in the list."""
+    import openpyxl
+
+    rows = openpyxl.load_workbook(xlsx, data_only=True, read_only=True).worksheets[0].iter_rows(values_only=True)
+    header = next((row for row in rows if row and row[0] == "Unidad"), None)
+    if header is None or tuple(str(v).strip() for v in header[:8]) != MODENA_HEADER:
+        raise ValueError(f"El inventario de Módena cambió de columnas ({header and header[:8]}): revisá el lector")
+    units = []
+    for code, typology, floor, area, status, price, down, instalment, *_ in rows:
+        if typology not in MODENA_TYPES:
+            continue
+        status = MODENA_STATUS[str(status).strip().lower()]
+        for_sale = status == "disponible"
+        if for_sale and not (price and down and instalment):
+            raise ValueError(f"Módena {code}: está libre y no tiene precio o plan en la lista")
+        payment = ([{"concepto": "entrega", "monto": round(down), "cantidad": 1},
+                    {"concepto": "cuotas", "monto": round(instalment), "cantidad": MODENA_INSTALMENTS}]
+                   if for_sale else [])
+        units.append(unit(str(code), int(floor), typology, float(area), price if for_sale else None, status,
+                          payment=payment))
+    return units
+
+
+READERS = {"lapachos": lapachos, "tower47": tower47, "boqueron": boqueron, "modena": modena}
 
 
 if __name__ == "__main__":
