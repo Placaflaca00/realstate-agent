@@ -3,7 +3,8 @@ into the system. It only fills in these forms: the code checks every number agai
 missing and asks for it (services/project_draft.py, services/project_checklist.py).
 
 Haiku by default (about USD 0.01 a project, measured on the official PDFs); the code asks Sonnet again only for a part
-whose check failed."""
+whose check failed. The vision model then looks at the photos the code took out of the brochure, only to say which
+ones are no photo (a logo, a background, a map): it never adds one, and without its answer every photo stays."""
 import base64
 import logging
 from typing import Literal, get_args
@@ -55,14 +56,37 @@ sus páginas y su imagen). Copiá TODAS las unidades de estas páginas, una por 
                "total_m2": number|null, "orientacion": string|null, "precio": number|null,
                "moneda": "USD"|"PYG"|"BRL", "estado": "disponible"|"reservada"|"vendida",
                "pago": [{"concepto": "Entrega (15%)", "monto": number, "cantidad": number|null}]}]}
-- "codigo": único en todo el edificio. Si la lista separa el piso y la unidad (piso 10, unidad A), juntalos: "10A".
-- "tipologia": si el brochure muestra tipologías (abajo), usá exactamente uno de esos nombres.
+- "codigo": como la lista lo escribe. Si la lista separa el piso y la unidad (piso 10, unidad A), juntalos: "10A". Si
+  la lista no tiene código de unidad (una fila por piso), el número de piso tal cual ("5"); si la fila agrupa varias
+  unidades del piso ("7.8.9.10"), el piso, un guion y el grupo como está: "7-7.8.9.10". No inventes códigos.
+- "tipologia": un nombre del brochure (abajo) solo si es el mismo tipo de unidad (un departamento no es una oficina)
+  y su superficie coincide; si no, como la lista la llama (el título de su sección: "MONOAMBIENTE", "61,25 M2").
 - "m2": la superficie propia de la unidad (cubierta o privativa); "total_m2": la total si la lista la da.
 - "estado": "vendida" si dice vendido o si la fila está tachada, cubierta o en gris; "reservada" si dice reservado.
 - "precio": el precio total de la unidad, como número entero (85.100 -> 85100). null si la lista no lo da.
 - "pago": solo si la lista da los montos de esa unidad (entrega, cuotas, refuerzos); si no, lista vacía.
-- Si la lista no dice la tipología de la unidad, usá la que corresponda según su superficie y su posición.
+- Si la lista no dice la tipología de la unidad, su tipo y su superficie: "Oficina 61,25 m²", "Departamento 31,5 m²".
+- Si da varios planes de cuotas para elegir (24, 36 o 48 cuotas), copiá cada uno como un pago con su "cantidad".
 - Copiá todo como aparece. No inventes ni completes filas que no están."""
+
+# What each image the code took out of a brochure is, as the vision model sees it (services/project_draft.py,
+# `check_photos`). Only the last ones are taken out; a kind the model invents counts as a photo.
+SEEN_KINDS = ("foto", "render", "plano", "logo", "marca_de_agua", "fondo", "texto", "mapa", "grafico", "codigo_qr",
+              "otro")
+NOT_PHOTOS = frozenset(SEEN_KINDS[3:])
+
+PHOTOS_PROMPT = """Arriba están, numeradas, las imágenes que el código sacó del brochure de un proyecto inmobiliario de
+Paraguay para usarlas como sus fotos. Decí qué es cada una y respondé SOLO con un objeto JSON:
+{"fotos": [{"n": 1, "es": "foto"|"render"|"plano"|"logo"|"marca_de_agua"|"fondo"|"texto"|"mapa"|"grafico"|"codigo_qr"|"otro"}]}
+- "foto" o "render": muestra el edificio, sus espacios comunes, un departamento o la vista desde él, aunque tenga un
+  logo o un texto chico encima.
+- "plano": la planta de un piso o de un departamento, también en 3D.
+- "logo" o "marca_de_agua": un logo, una letra o un símbolo, aunque ocupe toda la imagen.
+- "fondo": un color liso, un degradé o una textura, sin nada que mostrar.
+- "texto": sobre todo letras o números.
+- "mapa", "grafico", "codigo_qr": lo que dicen.
+- "otro": algo que no muestra el proyecto (la ciudad, una persona, un ícono).
+Una entrada por imagen, con su número."""
 
 
 def _clip(value, size: int):
@@ -288,6 +312,25 @@ class PriceListReading(BaseModel):
         return [u for u in (value or []) if isinstance(u, dict) and str(u.get("codigo") or "").strip()]
 
 
+class PhotoSeen(BaseModel):
+    n: int
+    es: Literal[SEEN_KINDS] = "foto"
+
+    @field_validator("es", mode="before")
+    @classmethod
+    def known_kind(cls, value):
+        return value if value in SEEN_KINDS else "foto"
+
+
+class PhotosReading(BaseModel):
+    fotos: list[PhotoSeen] = Field(default_factory=list)
+
+    @field_validator("fotos", mode="before")
+    @classmethod
+    def numbered(cls, value):
+        return [f for f in (value or []) if isinstance(f, dict) and isinstance(f.get("n"), int)]
+
+
 def _pages_content(pages) -> list[dict]:
     """Each page as its text and its image (`pages`: services/project_draft.Page)."""
     content = []
@@ -300,8 +343,9 @@ def _pages_content(pages) -> list[dict]:
 
 class ProjectReader:
     def __init__(self, api_key: str, model: str, careful_model: str, base_url: str = "https://api.anthropic.com",
-                 http: httpx.AsyncClient | None = None):
+                 http: httpx.AsyncClient | None = None, photo_model: str | None = None):
         self.api_key, self.model, self.careful_model = api_key, model, careful_model
+        self.photo_model = photo_model or careful_model  # looks at the brochure's photos (`photos`)
         self.base_url, self.http = base_url.rstrip("/"), http or httpx.AsyncClient(timeout=240)
         self.meter = None  # records what each reading cost (services/usage.py)
 
@@ -310,7 +354,7 @@ class ProjectReader:
         if not settings.anthropic_api_key or not settings.document_model:
             return None
         return cls(settings.anthropic_api_key, settings.document_model, settings.project_careful_model,
-                   settings.anthropic_base_url)
+                   settings.anthropic_base_url, photo_model=settings.anthropic_vision_model)
 
     async def brochure(self, pages, file_name: str) -> BrochureReading | None:
         content = [{"type": "text", "text": f"Archivo: {file_name[:200]} ({len(pages)} páginas)"},
@@ -324,3 +368,12 @@ class ProjectReader:
                    {"type": "text", "text": PRICE_LIST_PROMPT}]
         return await ask_for_json(self, content, PriceListReading, "price list reading", max_tokens=32000,
                                   model=self.careful_model if careful else None)
+
+    async def photos(self, images: list[bytes]) -> PhotosReading | None:
+        """What each of these photos (JPEG, numbered from 1) is."""
+        content = []
+        for number, image in enumerate(images, start=1):
+            content += [{"type": "text", "text": f"[imagen {number}]"}, image_block(base64.b64encode(image).decode())]
+        content.append({"type": "text", "text": PHOTOS_PROMPT})
+        return await ask_for_json(self, content, PhotosReading, "photo check", max_tokens=4000,
+                                  model=self.photo_model)

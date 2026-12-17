@@ -238,17 +238,20 @@ async def apply_update(session: AsyncSession, offer: SellerOffer) -> str:
 
 async def earlier_reading(session: AsyncSession, offer: SellerOffer, documents: list[OfferDocument],
                           update: bool) -> SellerOffer | None:
-    """The latest other offer that had all these PDFs (the same files: their fingerprint) and was read: as a new
-    project, or (`update`) as a new list of a loaded one."""
+    """The latest other offer that had these PDFs and no other (the same files: their fingerprint) and was read: as
+    a new project, or (`update`) as a new list of a loaded one. One read with more files is another reading: it may
+    hold another project's units."""
     mine = {d.sha256 for d in documents if d.sha256 and d.kind in READ_KINDS}
     if not mine:
         return None
+    candidates = select(OfferDocument.offer_id).where(OfferDocument.tenant_id == offer.tenant_id,
+                                                      OfferDocument.sha256.in_(mine), OfferDocument.offer_id != offer.id)
     had = defaultdict(set)
     for offer_id, fingerprint in (await session.execute(select(OfferDocument.offer_id, OfferDocument.sha256).where(
-            OfferDocument.tenant_id == offer.tenant_id, OfferDocument.sha256.in_(mine),
-            OfferDocument.offer_id != offer.id))).all():
+            OfferDocument.offer_id.in_(candidates), OfferDocument.kind.in_(READ_KINDS),
+            OfferDocument.sha256.is_not(None)))).all():
         had[offer_id].add(fingerprint)
-    ids = [offer_id for offer_id, fingerprints in had.items() if fingerprints >= mine]
+    ids = [offer_id for offer_id, fingerprints in had.items() if fingerprints == mine]
     if not ids:
         return None
     for other in await session.scalars(select(SellerOffer).where(SellerOffer.id.in_(ids))

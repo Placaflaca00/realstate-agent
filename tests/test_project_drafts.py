@@ -1,15 +1,19 @@
 """Captaciones, brochure mode step 2: the whole project read from its PDFs (the AI fills forms, the code checks every
 number against the PDF), the sender asked what is missing one thing at a time, and the project loaded and published
 when the advisor accepts it. No AI is called: the readers are fakes and the PDFs are made here."""
+import io
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
+import pypdfium2 as pdfium
 import pytest
+from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.orm.attributes import flag_modified
 from test_brochures import ScriptedLLM, make_pdf, make_service, received, send_pdfs, talk
 
-from app.ai.project_reader import BrochureReading, PriceListReading
+from app.ai.project_reader import BrochureReading, PhotosReading, PriceListReading
 from app.channels.telegram import parse_update
 from app.core.config import settings
 from app.dialogue import replies
@@ -17,19 +21,25 @@ from app.models import Agent, Project, Property, SellerOffer
 from app.services import project_draft, seller_offers
 from app.services.documents import stored_file
 from app.services.google_maps import PlaceMatch
-from app.services.project_checklist import apply_answer, missing, to_ask
+from app.services.project_checklist import apply_answer, carry_answers, missing, to_ask
 from app.services.project_draft import (
     amounts_in,
     build_spec,
+    check_photos,
     day_of,
     doubtful_prices,
     draft_project,
+    expand_groups,
+    extract_photos,
     month_of,
+    one_plan,
+    read_price_list,
     set_aside,
     settle_units,
     unify_typologies,
     unique_codes,
     verify_units,
+    written_in,
 )
 from app.workers import telegram_bot
 from app.workers.telegram_bot import Bot, prepare_draft
@@ -76,6 +86,37 @@ def covered_pdf(lines: list[str], covered: set[int]) -> bytes:
     out += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
     out += f"trailer\n<< /Size {len(bodies) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
     return bytes(out)
+
+
+def picture(size=(900, 700)) -> Image.Image:
+    """A photo: patches of light and shade everywhere, nothing plain."""
+    return Image.effect_noise((size[0] // 30, size[1] // 30), 60).resize(size, Image.Resampling.NEAREST).convert("RGB")
+
+
+def image_pdf(*pages: list[Image.Image]) -> bytes:
+    """A real PDF with these images on its pages; an RGBA image keeps its see-through parts, as a brochure's image
+    clipped by its page or laid over it (a logo, a watermark)."""
+    pdf = pdfium.PdfDocument.new()
+    for images in pages:
+        page = pdf.new_page(1000, 800)
+        for image in images:
+            placed = pdfium.PdfImage.new(pdf)
+            placed.set_bitmap(pdfium.PdfBitmap.from_pil(image))
+            placed.set_matrix(pdfium.PdfMatrix().scale(*image.size).translate(20, 20))
+            page.insert_obj(placed)
+        page.gen_content()
+    out = io.BytesIO()
+    pdf.save(out)
+    return out.getvalue()
+
+
+def see_through(image: Image.Image, box: tuple[int, int, int, int]) -> Image.Image:
+    """The image with this part of it see-through."""
+    image = image.convert("RGBA")
+    alpha = image.getchannel("A")
+    alpha.paste(0, box)
+    image.putalpha(alpha)
+    return image
 
 
 def unit(code, typology, area, price, status="disponible", floor=None):
@@ -128,6 +169,52 @@ def test_a_table_per_floor_gets_codes_with_their_floor():
     assert [u["code"] for u in units] == ["6A", "7A", "12B"]
 
 
+def test_files_sent_together_go_with_the_project_their_name_or_their_sizes_say():
+    def names(*documents):
+        return [[d.file_name for d in g] for g in seller_offers.split_by_project(list(documents))]
+    sol = received("brochure", "sol.pdf", proyecto="Torre Sol")
+    lago = received("brochure", "lago.pdf", proyecto="Torre Lago")  # "torre" says what it is, not which one
+    lago_list = received("lista_precios", "lista.pdf", proyecto="TORRE LAGO Fase 2")
+    unnamed = received("lista_precios", "sin nombre.pdf", proyecto=None)
+    assert names(lago_list, sol, lago, unnamed) == [["sol.pdf", "sin nombre.pdf"], ["lago.pdf", "lista.pdf"]]
+    assert names(lago, received("lista_precios", "otra.pdf", proyecto="Vista Lago")) == [["lago.pdf"], ["otra.pdf"]]
+
+
+def test_a_list_with_one_row_per_floor_and_size_keeps_every_row():
+    units = [unit(str(f), name, m2, price + f, floor=f) for f in (5, 6, 7)
+             for name, m2, price in (("Mono", 29, 46000), ("1 dormitorio", 36.4, 58000))]
+    unique_codes(units)
+    assert [u["code"] for u in units[:3]] == ["5 (29 m²)", "5 (36,4 m²)", "6 (29 m²)"]
+    blocks = [unit(f"{f}-4", kind, 33.1, f, floor=f) for f in (7, 8, 9)
+              for kind in ("Departamento 33,1 m²", "Oficina 33,1 m²")]
+    unique_codes(blocks)  # two blocks with the same numbers and sizes: their typology tells them apart
+    assert [u["code"] for u in blocks[:2]] == ["7-4 Departamento", "7-4 Oficina"]
+    misread = [unit("101", "Mono", 29, 1), unit("101", "Mono", 33, 2), unit("102", "Mono", 29, 3)]
+    unique_codes(misread)  # one code twice is a misreading: it stays a problem of the list
+    assert [u["code"] for u in misread] == ["101", "101", "102"]
+
+
+def test_a_row_for_several_units_of_a_floor_is_one_unit_each():
+    rows = [unit("7-3.4.9", "Dpto", 33.1, 61900, floor=7), unit("8-3.4.9", "Dpto", 33.1, 62200, floor=8),
+            unit("2.1", "Dpto", 40, 1, floor=2), unit("35.36", "Dpto", 35.36, 2, floor=4),
+            unit("5-35.36", "Dpto", 35.36, 3, floor=5), unit("6-35.36", "Dpto", 35.36, 4, floor=6)]
+    assert [(u["code"], u["price"]) for u in expand_groups(rows)] == [
+        ("7-3", 61900), ("7-4", 61900), ("7-9", 61900), ("8-3", 62200), ("8-4", 62200), ("8-9", 62200),
+        ("2.1", 1), ("35.36", 2), ("5-35.36", 3), ("6-35.36", 4)]
+
+
+def test_instalment_plans_to_choose_from_are_not_added_up():
+    def priced(price, *payments):
+        return unit("101", "Mono", 30, price) | {"payment": [
+            {"concepto": name, "monto": amount, **({"cantidad": count} if count else {})}
+            for name, amount, count in payments]}
+    choose = priced(50000, ("Entrega (20%)", 10000, None), ("24 cuotas", 1667, 24), ("36 cuotas", 1111, 36),
+                    ("48 cuotas", 860, 48))
+    assert abs(project_draft.paid(choose) - 50000) < 20  # one plan, not the three
+    both = priced(50000, ("Entrega", 10000, None), ("Refuerzos", 5000, 2), ("Cuotas", 1000, 30))
+    assert project_draft.paid(both) == 50000  # refuerzos and cuotas are paid both
+
+
 def test_the_lists_typologies_take_the_brochures_names_when_only_one_matches():
     units = [unit("1", "Departamento Tipo 01", 231, 1), unit("2", "2 Dormitorios", 70, 1), unit("3", "Monoambiente", 28, 1)]
     names = unify_typologies(units, ["Tipo 01 y 02", "2 Habitaciones", "Monoambiente JR.", "Monoambiente Frontal"])
@@ -172,6 +259,52 @@ def test_a_row_whose_total_area_was_not_read_is_not_doubtful():
     units = [unit(f"{n}05", "Tipo 05", 150, 600_000 + 5000 * n, floor=n) | {"total_m2": 260} for n in range(1, 7)]
     units[3]["total_m2"] = None
     assert doubtful_prices(units) == {}
+
+
+async def test_parking_and_storage_are_sold_apart_and_only_what_the_list_says_is_a_condition():
+    lines = ["Lista de precios", "Unidad Tipologia m2 Precio", "101 1 dormitorio 52,30 USD 85.100",
+             "C1 Cochera 12,5 USD 9.800", "C2 Cochera 12,5 USD 9.800", "B1 Baulera 3 USD 2.900",
+             "Entrega 25% - Saldo en 36 cuotas mensuales", "Precios con IVA incluido"]
+    reading = PriceListReading.model_validate({
+        "forma_pago": ["Entrega 25%", "25% de entrega", "36 cuotas mensuales"],
+        "condiciones": ["Los precios incluyen IVA",  # said otherwise, but said
+                        ("Esta página solo muestra cocheras y bauleras, que no están entre las tipologías del brochure. "
+                         "Se crearon como tipologías propias."),  # the AI's own note about its reading
+                        "Entrega de 2.450 y cuotas de 204,17 para las cocheras"],  # numbers the list does not write
+        "tipologias": [{"nombre": "1 dormitorio"}, {"nombre": "Cochera"}, {"nombre": "Baulera"}],
+        "unidades": [{"codigo": "101", "tipologia": "1 dormitorio", "m2": 52.3, "precio": 85100},
+                     {"codigo": "C1", "tipologia": "Cochera", "m2": 12.5, "precio": 9800},
+                     {"codigo": "C2", "tipologia": "Cochera", "m2": 12.5, "precio": 9800},
+                     {"codigo": "B1", "tipologia": "Baulera", "m2": 3, "precio": 2900}]})
+    listed = await read_price_list(FakeReader(brochure_reading(), reading), [make_pdf(lines)], ["1 Dormitorio"])
+    assert [u["code"] for u in listed["units"]] == ["101"] and [t.nombre for t in listed["typologies"]] == ["1 dormitorio"]
+    assert listed["extras"] == ["Cochera (12,5 m²): USD 9.800", "Baulera (3 m²): USD 2.900"]
+    assert listed["conditions"] == ["Los precios incluyen IVA"]
+    assert listed["payment_plan"] == ["25% de entrega", "36 cuotas mensuales"]
+    spec, units = build_spec("Torre Lago", brochure_reading(extras=["Cocheras: se venden aparte"]), listed, [], TODAY)
+    assert [t["name"] for t in spec["typologies"]] == ["1 Dormitorio"] and [u["code"] for u in units] == ["101"]
+    assert spec["extras"] == ["Cocheras: se venden aparte", "Cochera (12,5 m²): USD 9.800", "Baulera (3 m²): USD 2.900"]
+    # A brochure without a list: its parking is not a typology either.
+    alone, _ = build_spec("Torre Lago", brochure_reading(tipologias=[{"nombre": "1 Dormitorio"}, {"nombre": "Cocheras"}]),
+                          None, [], TODAY)
+    assert [t["name"] for t in alone["typologies"]] == ["1 Dormitorio"]
+    assert project_draft.sold_apart("EST") and project_draft.sold_apart("Cochera auto")
+    assert not project_draft.sold_apart("Estudio") and not project_draft.sold_apart("Torre Este")
+    assert written_in("Los precios incluyen IVA", "Precios con IVA incluido")
+    assert not written_in("Se crearon como tipologías propias", "Precios con IVA incluido")
+
+
+def test_the_payment_plan_is_written_once_and_a_parking_price_is_not_a_condition():
+    parts = [["10% de entrega", "4 refuerzos del 5% cada uno", "15% de posesión", "40 cuotas mensuales"],
+             ["5% 1er refuerzo", "15% posesión"], ["15% en posesión", "Saldo financiado"]]  # each part of the list
+    assert one_plan(parts) == ["10% de entrega", "4 refuerzos del 5% cada uno", "15% de posesión",
+                               "40 cuotas mensuales", "Saldo financiado"]
+    conditions = ["Precios sujetos a modificación sin previo aviso", "Precios sujetos a modificación sin previo aviso.",
+                  "Cocheras USD 14.500 (1er Nivel)", "Las cocheras se venden por separado"]
+    listed_ = listed([], conditions=conditions, payment_plan=[])
+    spec, _ = build_spec("Torre Lago", brochure_reading(extras=["Bauleras: USD 1.900"]), listed_, [], TODAY)
+    assert spec["conditions"] == ["Precios sujetos a modificación sin previo aviso", "Las cocheras se venden por separado"]
+    assert spec["extras"] == ["Bauleras: USD 1.900", "Cocheras USD 14.500 (1er Nivel)"]
 
 
 def test_dates_are_read_as_people_write_them():
@@ -294,6 +427,39 @@ async def test_the_sender_is_asked_one_thing_at_a_time_until_nothing_is_missing(
     assert offer.draft["spec"]["developer"] == "Cresia" and offer.draft["spec"]["delivery"] == "2029-03-01"
 
 
+async def test_files_of_several_projects_sent_at_once_are_read_apart_and_asked_one_project_at_a_time(
+        session, tenant, maps, redis):
+    service = make_service(ScriptedLLM(), maps, redis)
+    brochure = received("brochure", "Torre Lago.pdf", proyecto="Torre Lago")
+    brochure.data = make_pdf(["Torre Lago", "Tipo 1: 52,30 m2", "Tipo 2: 78,15 m2"])
+    its_list = received("lista_precios", "precios.pdf", proyecto="Lago Garden")  # no word in common: its sizes
+    its_list.data = make_pdf(["101 52.30 85,100", "102 78.15 120,400"])
+    other = received("lista_precios", "Monte Sol.pdf", proyecto="Monte Sol")
+    other.data = make_pdf(["7 33.10 61,900", "8 44.70 80,300"])
+    result = await send_pdfs(service, session, tenant, other, brochure, its_list)
+    assert ("¡Gracias! Recibí 2 proyectos: el brochure de Torre Lago y su lista de precios, y la lista de precios de "
+            "Monte Sol 👍") in result.reply
+    lago, rio = [await session.get(SellerOffer, i) for i in (result.draft_offer, *result.also_read)]
+    assert (lago.project, rio.project) == ("Torre Lago", "Monte Sol")
+    assert sorted(d.file_name for d in await seller_offers.documents_of(session, lago.id)) == [
+        "Torre Lago.pdf", "precios.pdf"]
+    assert lago.draft_status == rio.draft_status == "leyendo"
+    lago.draft, rio.draft = a_draft(), a_draft()
+    rio.draft["spec"]["name"] = "Monte Sol"
+    await session.commit()
+    first = await ready(service, session, tenant, lago.id)
+    assert first.reply.startswith("Ya leí Torre Lago 👍")
+    waits = await ready(service, session, tenant, rio.id)  # read while they answer about Torre Lago: it waits
+    assert waits.reply == "" and (await session.get(SellerOffer, rio.id)).draft_status == "preguntando"
+    for answer in ("no sé",) * 6:
+        last = await talk(service, session, tenant, answer)
+    assert last.ready_offer == lago.id and "¡Listo, ya tengo todo! 🙌" in last.reply
+    assert "\n\nYa leí Monte Sol 👍" in last.reply and last.reply.endswith(replies.PROJECT_QUESTIONS["desarrolladora"])
+    answered = await talk(service, session, tenant, "Cresia")
+    assert answered.reply.startswith("Anotado ✅") and (await session.get(SellerOffer, rio.id)).draft["spec"][
+        "developer"] == "Cresia"
+
+
 async def test_a_question_of_their_own_is_answered_and_the_pending_one_asked_again(session, tenant, maps, redis):
     service = make_service(ScriptedLLM({"intent": "consulta", "pregunta": "¿Cuánto cobra?"}), maps, redis)
     offer = await drafted_offer(session, tenant, service)
@@ -398,6 +564,69 @@ async def test_the_worker_reads_the_project_in_the_background_and_queues_the_que
                                      "user_id": "555", "message_id": 0, "text": None})]
 
 
+class CountingReader(FakeReader):
+    def __init__(self, brochure, price_list):
+        super().__init__(brochure, price_list)
+        self.read = {"brochure": 0, "price_list": 0}
+
+    async def brochure(self, pages, file_name):
+        self.read["brochure"] += 1
+        return await super().brochure(pages, file_name)
+
+    async def price_list(self, pages, known, careful=False):
+        self.read["price_list"] += 1
+        return await super().price_list(pages, known, careful)
+
+
+async def test_a_price_list_sent_after_the_brochure_was_read_is_read_with_it(session, tenant, maps, redis, engine,
+                                                                            monkeypatch):
+    monkeypatch.setattr(telegram_bot, "SessionLocal", async_sessionmaker(engine, expire_on_commit=False))
+    service = make_service(ScriptedLLM(), maps, redis)
+    brochure = received()
+    brochure.data = make_pdf(["Torre Lago"])
+    await send_pdfs(service, session, tenant, brochure)
+    offer_id = (await talk(service, session, tenant, "no tengo")).draft_offer  # read without its list
+    offer = await session.get(SellerOffer, offer_id)
+    units = PriceListReading.model_validate({"unidades": [
+        {"codigo": "101", "tipologia": "1 Dormitorio", "m2": 52.3, "precio": 85100},
+        {"codigo": "201", "tipologia": "2 Dormitorios", "m2": 74.1, "precio": 120400}]})
+    reader = CountingReader(brochure_reading(), units)
+    bot = Bot(None, service, None, None, project_reader=reader)
+    await prepare_draft(bot, offer.id, "555")
+    await session.refresh(offer)
+    assert offer.draft["units"] == [] and "precio:1 Dormitorio" in {m.key for m in missing(offer.draft)}
+    for key, answer in (("barrio", "San Isidro"), ("desarrolladora", "no sé")):  # what the sender said meanwhile
+        await apply_answer(offer.draft, key, answer, TODAY)
+    offer.draft["asked"] = {"barrio": 1, "desarrolladora": 1}
+    flag_modified(offer, "draft")
+    await session.commit()
+
+    price_list = received("lista_precios", name="Lista Torre Lago.pdf")
+    price_list.data = make_pdf(LIST_LINES)
+    sent = await send_pdfs(service, session, tenant, price_list)
+    assert sent.draft_offer == offer.id and sent.plan == "brochure_leyendo"
+    await prepare_draft(bot, offer.id, "555")
+    await session.refresh(offer)
+    draft = offer.draft
+    assert [u["code"] for u in draft["units"]] == ["101", "201"] and reader.read == {"brochure": 2, "price_list": 1}
+    assert draft["spec"]["location"]["neighborhood"] == "San Isidro" and draft["unknown"] == ["desarrolladora"]
+    assert draft["asked"] == {"barrio": 1, "desarrolladora": 1}
+    # Nothing new: what was read is not read again.
+    await prepare_draft(bot, offer.id, "555")
+    assert reader.read == {"brochure": 2, "price_list": 1}
+
+
+async def test_an_answer_only_fills_what_the_new_reading_still_misses():
+    earlier = a_draft(barrio=None, desarrolladora=None)
+    await apply_answer(earlier, "desarrolladora", "Grupo Lago", TODAY)
+    await apply_answer(earlier, "ubicacion", "", TODAY, location=(-25.51, -54.61))
+    now = a_draft(barrio=None, desarrolladora="Lago Desarrollos")  # the new reading says who builds it
+    await carry_answers(now, earlier, TODAY)
+    assert now["spec"]["developer"] == "Lago Desarrollos" and "desarrolladora" not in now["answers"]
+    place = now["spec"]["location"]
+    assert (place["latitude"], place["longitude"], place["source"]) == (-25.51, -54.61, "pin")
+
+
 def test_a_location_pin_is_read_from_telegram():
     message = parse_update({"update_id": 1, "message": {
         "message_id": 9, "chat": {"id": 555, "type": "private"}, "from": {"id": 555, "first_name": "Ana"},
@@ -409,9 +638,55 @@ async def test_draft_project_puts_the_pdfs_together(tmp_path, maps):
     units = PriceListReading.model_validate({"vigencia": "hasta el 30/11/2026", "unidades": [
         {"codigo": "101", "tipologia": "1 Dormitorio", "m2": 52.3, "precio": 85100}]})
     draft = await draft_project(FakeReader(brochure_reading(), units), maps, UUID(int=1), "Proyecto",
-                                ("Torre.pdf", make_pdf(["Torre Lago"])), [make_pdf(LIST_LINES)], TODAY)
+                                ("Torre.pdf", image_pdf([picture()])), [make_pdf(LIST_LINES)], TODAY)
     assert draft["spec"]["price_list"]["valid_until"] == "2026-11-30" and draft["photos"][0]["muestra"] == "fachada"
     assert draft["spec"]["shared_photos"] == [draft["photos"][0]["file"]]
+
+
+# ---------- the brochure's photos ----------
+
+def test_only_what_each_image_shows_is_kept_and_no_background_logo_or_repeated_image(tmp_path):
+    facade = picture()
+    plan = see_through(picture((800, 600)), (400, 0, 800, 300))  # a plan cut out of its background
+    logo = Image.new("RGBA", (600, 600), (0, 0, 0, 0))
+    logo.paste((240, 230, 220, 60), (100, 100, 500, 500))  # a watermark: a pale letter over the page
+    data = image_pdf([Image.new("RGB", (1000, 800), (90, 70, 50)), facade, logo],  # the page's own background
+                     [see_through(facade, (0, 0, 600, 700))],  # the same render, most of it hidden by the page
+                     [plan], [Image.new("RGB", (1000, 800), (235, 228, 215))])
+    photos = extract_photos(data, tmp_path, {1: {"muestra": "fachada"}, 2: {"muestra": "fachada"},
+                                             3: {"muestra": "planta", "tipologia": "1 Dormitorio"},
+                                             4: {"muestra": "tapa"}})
+    assert [(p["page"], p["muestra"], p["tipologia"]) for p in photos] == [(1, "fachada", None),
+                                                                          (3, "planta", "1 Dormitorio")]
+    kept = Image.open(tmp_path / photos[1]["file"])
+    assert kept.size == (800, 600) and min(kept.getpixel((700, 100))) > 240  # its see-through part is white, not black
+    # The same file names when the brochure is taken out again (the draft keeps them).
+    assert [p["file"] for p in extract_photos(data, tmp_path / "again", {1: {"muestra": "fachada"}})] == \
+        [photos[0]["file"]]
+
+
+class PhotoLooker:
+    """The vision model's answer about the photos, as a fake."""
+
+    def __init__(self, answer: PhotosReading | None):
+        self.answer, self.shown = answer, []
+
+    async def photos(self, images):
+        self.shown.append(len(images))
+        return self.answer
+
+
+async def test_the_vision_model_only_takes_out_what_it_says_is_no_photo(tmp_path):
+    photos = extract_photos(image_pdf([picture()], [picture()], [picture()]), tmp_path,
+                            {n: {"muestra": "amenity"} for n in (1, 2, 3)})
+    answer = PhotosReading.model_validate({"fotos": [{"n": 2, "es": "logo"}, {"n": 3, "es": "algo nuevo"},
+                                                     {"n": 9, "es": "fondo"}, {"n": "1", "es": "texto"}]})
+    looker = PhotoLooker(answer)
+    kept = await check_photos(looker, tmp_path, photos)
+    assert looker.shown == [3] and [p["page"] for p in kept] == [1, 3]  # an unknown kind or number changes nothing
+    assert not (tmp_path / photos[1]["file"]).exists() and (tmp_path / photos[0]["file"]).exists()
+    assert await check_photos(PhotoLooker(None), tmp_path, kept) == kept  # no answer: every photo stays
+    assert await check_photos(object(), tmp_path, kept) == kept  # a reader that cannot look
 
 
 # ---------- the panel ----------

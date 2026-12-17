@@ -56,6 +56,7 @@ from ..services.guardrails import Guardrails
 from ..services.handover import Handover
 from ..services.history import ConversationHistory
 from ..services.photos import PhotoIndex, PhotoMatch, build_index, indexed_photos, local_file
+from ..services.project_checklist import carry_answers
 from ..services.scheduling import VisitScheduler
 from ..services.transcription import Transcriber
 from ..services.usage import Meter, midnight, spent_since
@@ -377,10 +378,10 @@ async def _handle_batch(bot: "Bot", batch: ConversationBatch) -> None:
         await notify_offer(bot, result.offer_id)
     if result.offer_update:
         await notify_offer_documents(bot, *result.offer_update)
-    if result.draft_offer:
-        start_draft(bot, result.draft_offer, chat)
-    if result.ready_offer:
-        await notify_offer(bot, result.ready_offer)
+    for offer_id in ([result.draft_offer] if result.draft_offer else []) + result.also_read:
+        start_draft(bot, offer_id, chat)
+    for offer_id in ([result.ready_offer] if result.ready_offer else []) + result.also_ready:
+        await notify_offer(bot, offer_id)
 
 
 MAX_FILE_IDS = 5000  # photo ids kept in memory (more: forgotten, the photos are uploaded again)
@@ -400,7 +401,9 @@ async def prepare_draft(bot: "Bot", offer_id: UUID, chat: str) -> None:
     then queues an event in the chat: the bot asks its sender what is missing, in order with what they write. Without
     the AI, over the day's budget or on any failure, the draft stays empty and the advisor gets the PDFs as they are.
     What was read before is not read again (services/project_update.py): a project already loaded only has its new
-    price list read and compared, and the same PDFs read for another offer have that reading copied."""
+    price list read and compared, and the same PDFs read for another offer have that reading copied. A file that came
+    after the reading (the price list of a brochure read without it) has the project read again with it, keeping what
+    the sender had answered (project_checklist.carry_answers)."""
     try:
         async with SessionLocal() as session:
             offer = await session.get(SellerOffer, offer_id)
@@ -418,8 +421,11 @@ async def prepare_draft(bot: "Bot", offer_id: UUID, chat: str) -> None:
             earlier = await project_update.earlier_reading(session, offer, [d for d, _ in documents],
                                                            update=project is not None)
             sender = getattr(await session.get(Lead, earlier.lead_id), "name", None) if earlier else None
-            how = "read"
-            if project and not lists:
+            files = sorted({d.sha256 for d, _ in documents if d.sha256})
+            old, offer.draft, how = offer.draft, None, "read"
+            if old is not None and set(files) <= set(old.get("files", [])):
+                offer.draft, how = old, "already read with these files"
+            elif project and not lists:
                 offer.draft, how = project_update.known_draft(project), "already loaded"
             elif project and (earlier or can_read):
                 read = earlier.draft["read"] if earlier else await project_update.read_list(
@@ -436,6 +442,13 @@ async def prepare_draft(bot: "Bot", offer_id: UUID, chat: str) -> None:
                 offer.draft, how = await project_draft.draft_project(
                     bot.project_reader, bot.service.manager.maps, offer.id, offer.project or "Proyecto", brochure,
                     lists, now.date()), "read"
+            if offer.draft is None:
+                offer.draft = old  # not read again (no AI, over the day's budget): it stays as it was
+            elif offer.draft is not old:
+                offer.draft["files"] = files
+                if old is not None and not old.get("mode") and not offer.draft.get("mode"):
+                    await carry_answers(offer.draft, old, now.date())
+                    how += " again with a new file, keeping what the sender answered"
             if offer.draft is not None:
                 logger.info("offer %s: project %s (%s units, %s set aside, %s photos)", offer_id, how,
                             len(offer.draft["units"]), len(offer.draft.get("doubtful", [])), len(offer.draft["photos"]))
@@ -460,8 +473,8 @@ async def handle_draft_event(bot: "Bot", chat: str, event: dict) -> None:
     logger.info("chat %s: project of offer %s read -> %s", chat, event["offer_id"], result.plan)
     if result.reply:
         await send(bot.telegram, chat, result.reply, result.lead_id)
-    if result.ready_offer:
-        await notify_offer(bot, result.ready_offer)
+    for offer_id in ([result.ready_offer] if result.ready_offer else []) + result.also_ready:
+        await notify_offer(bot, offer_id)
 
 
 async def draft_deadlines(bot: "Bot", every_seconds: int = 600) -> None:

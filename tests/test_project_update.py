@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from test_brochures import ScriptedLLM, make_pdf, make_service, received, send_pdfs, talk
-from test_project_drafts import TODAY, FakeReader, a_draft, brochure_reading, listed, ready, unit
+from test_project_drafts import TODAY, FakeReader, a_draft, brochure_reading, image_pdf, listed, picture, ready, unit
 
 from app.ai.project_reader import PriceListReading
 from app.core.config import settings
@@ -204,7 +204,7 @@ async def test_the_same_pdfs_sent_by_someone_else_are_not_read_again(session, te
 
     second = await send_pdfs(service, session, tenant, received("brochure_con_precios"), user="777")
     [document] = await seller_offers.documents_of(session, second.draft_offer)
-    stored_file(document.stored_as).write_bytes(make_pdf(["Torre Lago"]))  # the brochure: its photos come out again
+    stored_file(document.stored_as).write_bytes(image_pdf([picture()]))  # the brochure: its photos come out again
     await worker_reads(service, second.draft_offer, NoReader(), chat="777")
 
     offer = await session.get(SellerOffer, second.draft_offer)
@@ -215,6 +215,26 @@ async def test_the_same_pdfs_sent_by_someone_else_are_not_read_again(session, te
     notice = await seller_offers.notice(session, offer.id)
     assert "🔁 Son los mismos PDF que te mandó Ana el " in notice.text
     assert "(lo rechazaste): no los leí de nuevo." in notice.text
+
+
+async def test_a_reading_made_with_more_files_is_not_copied(session, tenant, maps, redis):
+    service = make_service(ScriptedLLM(), maps, redis)
+    brochure = received("brochure_con_precios", "Torre Lago.pdf", proyecto="Torre Lago")
+    brochure.data = make_pdf(["Torre Lago"])
+    other = received("lista_precios", "otra.pdf", proyecto="Torre Lago")
+    other.data = make_pdf(["otra lista"])
+    first = await send_pdfs(service, session, tenant, brochure, other, user="555")
+    earlier = await session.get(SellerOffer, first.draft_offer)
+    earlier.draft, earlier.draft_status = a_draft(), "lista"
+    await session.commit()
+    again = received("brochure_con_precios", "Torre Lago.pdf", proyecto="Torre Lago")
+    again.data = make_pdf(["Torre Lago"])  # the same brochure alone
+    second = await send_pdfs(service, session, tenant, again, user="777")
+    offer = await session.get(SellerOffer, second.draft_offer)
+    alone = await seller_offers.documents_of(session, offer.id)
+    assert await project_update.earlier_reading(session, offer, alone, update=False) is None
+    both = await seller_offers.documents_of(session, earlier.id)
+    assert await project_update.earlier_reading(session, offer, both, update=False) == earlier
 
 
 def test_a_list_of_another_project_with_a_similar_name_is_read_as_a_new_one():

@@ -19,6 +19,7 @@ loaded and published at once (services/project_import.py, as the official projec
 A project already loaded is not read again (services/project_update.py): its new price list is compared with the
 loaded one, and accepting it updates only what changed."""
 import logging
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -29,10 +30,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.config import settings
 from ..models import Agent, Handoff, Lead, OfferDocument, Project, SellerOffer, Tenant
 from . import project_import, project_update
-from .documents import MATERIAL, WITH_PRICES, ReceivedDocument, store, stored_file
+from .documents import MATERIAL, WITH_PRICES, ReceivedDocument, sheet_rows, store, stored_file
 from .handoffs import AWAITING_PREFIX, _hand_over
 from .project_checklist import missing
-from .project_draft import discard, drafts_folder
+from .project_draft import amounts_in, discard, drafts_folder, kind_of, pdf_text
 from .property_search import fold
 from .visits import AgentNotice, ButtonOutcome, _say
 
@@ -74,6 +75,74 @@ def same_project(a: str, b: str) -> bool:
     """ "Boquerón Plaza" and "BOQUERON PLAZA Torre Viviendas" name the same project: one contains the other."""
     a, b = fold(a), fold(b)
     return bool(a and b and (a in b or b in a))
+
+
+# Words that name what a project is, not which one: "Torre Lago" and "Torre Sol" share only "torre".
+GENERIC_WORDS = {"torre", "torres", "tower", "towers", "edificio", "residencial", "residence", "residences",
+                 "condominio", "multiuso", "proyecto", "projeto", "lista", "precios", "precio", "tabla", "inventario",
+                 "brochure", "fase", "etapa", "lanzamiento", "departamentos", "oficinas", "business", "garden", "park",
+                 "plaza", "center", "centro", "home", "homes", "living", "suites", "the", "vista", "view", "lago",
+                 "parque", "jardin", "jardines", "villa", "sol", "gran", "grand", "royal", "premium", "life"}
+AREA = re.compile(r"(\d[\d.,]*)\s*(?:m²|m2|mts2?|mt2)", re.IGNORECASE)
+SHARED_AREAS = 2  # a price list whose name is not the brochure's is its own when the brochure writes 2 of its sizes
+
+
+def name_words(name: str | None) -> set[str]:
+    return {word for word in re.findall(r"[a-z0-9]{3,}", fold(name or "")) if word not in GENERIC_WORDS}
+
+
+def file_text(document: ReceivedDocument) -> str:
+    """The text of a file still in memory (CPU-bound): a PDF's pages, a sheet's rows; a photo has none."""
+    if not document.data:
+        return ""
+    kind = kind_of(document.data)
+    if kind == "pdf":
+        try:
+            return pdf_text(document.data)
+        except Exception:  # noqa: BLE001 — a PDF it cannot open says nothing
+            return ""
+    if kind == "hoja":
+        return " ".join(line for _, rows in sheet_rows(document.data) for line in rows)
+    return ""
+
+
+def shared_areas(brochure_text: str, list_text: str) -> int:
+    """How many sizes of a price list (numbers with decimals: 35.36, 61,25) the brochure writes as m²."""
+    areas = set().union(*(amounts_in(match) for match in AREA.findall(brochure_text))) if brochure_text else set()
+    return len({value for value in amounts_in(list_text) if value != int(value)} & areas)
+
+
+def split_by_project(documents: list[ReceivedDocument]) -> list[list[ReceivedDocument]]:
+    """Files sent at once, by project (CPU-bound: run it in a thread). The AI named each file's project; the code
+    decides which go together: a file joins another whose project has the same name or a word of it ("Lago Garden
+    II" and "Multiuso - Lago 2 e 3"), or a brochure that writes the sizes of its price list. A file with no name
+    joins the first project. Brochures first: each presents its project."""
+    groups: list[list[ReceivedDocument]] = []
+    texts: dict[int, str] = {}
+
+    def text(document: ReceivedDocument) -> str:
+        if id(document) not in texts:
+            texts[id(document)] = file_text(document)
+        return texts[id(document)]
+
+    def named_alike(a: ReceivedDocument, b: ReceivedDocument) -> bool:
+        return bool(a.project and b.project and (same_project(a.project, b.project)
+                                                 or name_words(a.project) & name_words(b.project)))
+
+    for document in sorted(documents, key=lambda d: d.kind not in MATERIAL):
+        group = next((g for g in groups if any(named_alike(document, d) for d in g)), None)
+        if group is None and document.kind not in MATERIAL and groups:
+            scores = [max((shared_areas(text(d), text(document)) for d in g if d.kind in MATERIAL), default=0)
+                      for g in groups]
+            best = max(scores)
+            group = groups[scores.index(best)] if best >= SHARED_AREAS and scores.count(best) == 1 else None
+        if group is None and not document.project and groups:
+            group = groups[0]
+        if group is None:
+            groups.append([document])
+        else:
+            group.append(document)
+    return groups
 
 
 async def open_brochure(session: AsyncSession, lead: Lead, project: str | None, now: datetime) -> SellerOffer | None:

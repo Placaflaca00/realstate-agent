@@ -112,4 +112,5 @@ class DocumentReader:
                                                     + ", ".join(str(number) for number, _ in facts.page_images)})
             content += [image_block(base64.b64encode(jpeg).decode()) for _, jpeg in facts.page_images]
         content.append({"type": "text", "text": PROMPT})
-        return await ask_for_json(self, content, DocumentReading, "document reading")
+        # Room for the model's thinking and its JSON: with 2000, a long list's reading was cut before its end.
+        return await ask_for_json(self, content, DocumentReading, "document reading", max_tokens=6000)

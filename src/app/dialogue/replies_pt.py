@@ -168,6 +168,9 @@ NOT_A_PDF = "Por enquanto leio os materiais em PDF. Pode me mandar em PDF?"
 SEND_PRICE_LIST = "Claro! Me mande a tabela de preços por aqui quando tiver."
 SEND_BROCHURE = "Claro! Me mande o material por aqui quando tiver."
 WITHOUT_IT = "Perfeito, vou passar assim para {advisor}. Te aviso por aqui assim que me responder."
+SEVERAL_PROJECTS_READING = ("Obrigado! Recebi {count} projetos: {what} 👍 Estou lendo para passar completos para "
+                            "{advisor}, cada um separado. Daqui a pouco te escrevo se faltar algum dado, um projeto "
+                            "de cada vez.")
 BROCHURE_READING = ("Obrigado! Recebi {what} 👍 Estou lendo para passar completo para {advisor}. Daqui a pouco te "
                     "escrevo se faltar algum dado.")
 WITHOUT_IT_READING = "Perfeito 👍 Vou ler para passar completo para {advisor}. Daqui a pouco te escrevo se faltar algum dado."
@@ -657,7 +660,7 @@ def documents_said(kinds: list[str], project: str | None) -> str:
     of = f" do {project}" if project else ""
     if "brochure_con_precios" in kinds or {"brochure", "lista_precios"} <= set(kinds):
         return f"o material{of}, com a tabela de preços" if "brochure_con_precios" in kinds else (
-            f"o material{of} e a tabela de preços")
+            f"o material{of} e {'as tabelas' if kinds.count('lista_precios') > 1 else 'a tabela'} de preços")
     if "brochure" in kinds:
         return f"o material{of}"
     if "lista_precios" in kinds:
@@ -889,3 +892,9 @@ ONLY_EN_POZO = "Com entrega imediata não tenho {search}: o que tenho está na p
 ALTERNATIVES_CLOSING = "Alguma te interessa, ou mudamos algum critério?"
 PHOTO_SIMILAR_INTRO = "Esse imóvel não está publicado por nós, mas tenho estes parecidos:"
 PHOTO_SIMILAR_CLOSING = "Quer ver fotos ou mais informações de algum? Me diga o número."
+
+
+def and_list(parts: list[str]) -> str:
+    """ "a, b e c"; "a e b, e c" when a part has its own "e". """
+    last = ", e " if any(" e " in part for part in parts) else " e "
+    return ", ".join(parts[:-1]) + last + parts[-1] if len(parts) > 1 else (parts[0] if parts else "")

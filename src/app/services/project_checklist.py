@@ -188,3 +188,22 @@ async def apply_answer(draft: dict, key: str, text: str, today: date, maps=None,
         draft.setdefault("answers", {})[key] = text[:300] if text else "📍 ubicación"
         return "ok"
     return "invalido"
+
+
+async def carry_answers(draft: dict, earlier: dict, today: date) -> None:
+    """The project read again because a file came later (the price list of a brochure read without it): what its
+    sender already answered, or said they do not know, stays. An answer only fills what the new reading still misses,
+    since the files come first; a location is kept as it was found (a pin, or an address already located)."""
+    still = {item.key for item in missing(draft)}
+    for key, text in earlier.get("answers", {}).items():
+        if key not in still:
+            continue
+        if key == "ubicacion":
+            place, found = draft["spec"]["location"], earlier["spec"]["location"]
+            for name in ("latitude", "longitude", "source", "address", "show_exact_address", "reference"):
+                place[name] = found.get(name)
+            draft.setdefault("answers", {})[key] = text
+        else:
+            await apply_answer(draft, key, text, today)
+    draft["unknown"] = [key for key in earlier.get("unknown", []) if key in still]
+    draft["asked"] = {key: times for key, times in earlier.get("asked", {}).items() if key in still}

@@ -1,5 +1,6 @@
 """Step 2 and 3 of a turn: decide what to do and get the facts. Plain code, fixed rules: for each intent, which query
 runs and which reply template is filled. The AI has no say here."""
+import asyncio
 import json
 import logging
 import re
@@ -116,7 +117,9 @@ class Outcome:
     # PDFs that joined a brochure the advisor already got: (offer id, document ids), she gets them on Telegram
     offer_update: tuple[UUID, list[UUID]] | None = None
     draft_offer: UUID | None = None  # brochure, step 2: its PDFs are complete, the whole project is read now
+    also_read: list[UUID] = field(default_factory=list)  # other projects sent at once: read now too, asked after
     ready_offer: UUID | None = None  # brochure, step 2: nothing more to ask the sender, the advisor gets it now
+    also_ready: list[UUID] = field(default_factory=list)  # other projects of theirs complete in the same turn
     question: UUID | None = None     # a question for the advisor, who may answer it on Telegram (services/knowledge.py)
     cards: list[Card | Pin] = field(default_factory=list)  # sent after the reply: one message per result (cards.py)
     closing: str | None = None       # sent after the cards: the question that ends them
@@ -362,6 +365,9 @@ class DialogueManager:
             return Outcome(Draft("pdf_no_aceptado", self._refused(refused[0]), rephrase=False))
         state = t.state
         note = "\n".join(line for line in t.text.splitlines() if line.strip() and not line.startswith(PDF_LINE))
+        projects = await asyncio.to_thread(seller_offers.split_by_project, kept) if len(kept) > 1 else [kept]
+        if len(projects) > 1 and settings.project_drafts:
+            return await self._several_projects(t, projects, refused, note)
         offer, created, added = await seller_offers.file_documents(t.session, t.tenant.id, t.lead, kept, note, t.now)
         kinds = {d.kind for d in await seller_offers.documents_of(t.session, offer.id)}
         what = r.documents_said([d.kind for d in kept], offer.project)
@@ -402,6 +408,35 @@ class DialogueManager:
         return Outcome(Draft(kind, text, rephrase=False, note=others), offer=offer if created else None,
                        offer_update=None if created else (offer.id, [d.id for d in added]))
 
+    async def _several_projects(self, t: Turn, projects: list[list[ReceivedDocument]], refused: list[ReceivedDocument],
+                                note: str) -> Outcome:
+        """Files of several projects sent at once: one offer each, never one project made of them all. Every one is
+        read now; the sender is asked what each still needs one project at a time (from_draft)."""
+        reading, said = [], []
+        for number, files in enumerate(projects):
+            offer, _, _ = await seller_offers.file_documents(t.session, t.tenant.id, t.lead, files,
+                                                             note if number == 0 else "", t.now)
+            said.append(r.documents_said([d.kind for d in files], offer.project))
+            if offer.draft_status in (None, "leyendo", "preguntando"):
+                offer.draft_status, offer.draft_updated_at = "leyendo", t.now
+                reading.append(offer.id)
+        t.state.seller, t.state.seller_asked = SellerInfo(), []
+        if t.lead.intent in (None, "desconocido"):
+            t.lead.intent = "vender"
+        others = " ".join(r.PDF_NOT_BROCHURE_TOO.format(name=d.file_name, what=d.reading.get("que_es") or "otra cosa")
+                          for d in refused if d.kind == "otro") or None
+        text = r.SEVERAL_PROJECTS_READING.format(count=len(projects), what=r.and_list(said), advisor=r.advisor())
+        return Outcome(Draft("brochure_leyendo", text, rephrase=False, note=others),
+                       draft_offer=reading[0] if reading else None, also_read=reading[1:])
+
+    async def _waiting_draft(self, t: Turn, but: UUID) -> SellerOffer | None:
+        """Another project of the same sender, read and waiting for its questions (sent with others at once)."""
+        return await t.session.scalar(
+            select(SellerOffer).where(SellerOffer.lead_id == t.lead.id, SellerOffer.kind == "brochure",
+                                      SellerOffer.status == "pendiente", SellerOffer.draft_status == "preguntando",
+                                      SellerOffer.id != but, SellerOffer.draft.is_not(None))
+            .order_by(SellerOffer.created_at).limit(1))
+
     # ---------- brochure, step 2: the project, completed by asking its sender ----------
 
     async def from_draft(self, t: Turn, offer_id: UUID) -> Outcome:
@@ -414,10 +449,22 @@ class DialogueManager:
             offer.draft_status = "lista"
             return Outcome(Draft("borrador_enviado", r.DRAFT_SENT.format(advisor=r.advisor()), rephrase=False),
                            ready_offer=offer.id)
+        asking = await t.session.get(SellerOffer, UUID(t.state.brochure_offer)) if t.state.brochure_offer else None
+        if asking is not None and asking.id != offer.id and asking.status == "pendiente" and \
+                asking.draft_status == "preguntando":
+            # They are answering about another of their projects: this one's questions come after (_ask_draft), and
+            # the question they are answering stays asked.
+            offer.draft_status, offer.draft_updated_at = "preguntando", t.now
+            t.state.pending = t.asked
+            return Outcome(Draft("borrador_nada", "", rephrase=False))
+        return await self._ask_draft(t, offer, self._draft_intro(offer))
+
+    @staticmethod
+    def _draft_intro(offer: SellerOffer) -> str:
         items = to_ask(offer.draft)
         project = offer.draft["spec"].get("name") or offer.project or "tu proyecto"
-        intro = r.DRAFT_INTRO.format(project=project, advisor=r.advisor(), missing=r.draft_missing(len(items)))
-        return self._ask_draft(t, offer, intro if items else "")
+        return r.DRAFT_INTRO.format(project=project, advisor=r.advisor(), missing=r.draft_missing(len(items))) \
+            if items else ""
 
     async def project_answer(self, t: Turn, location: tuple[float, float] | None) -> Outcome | None:
         """Their answer to what the bot asked of their project. None when it is not an answer (a question of their
@@ -433,15 +480,16 @@ class DialogueManager:
         result = await apply_answer(draft, key, t.text, t.now.date(), self.maps, location)
         offer.draft_updated_at = t.now
         if result == "invalido" and draft["asked"].get(key, 0) < MAX_ASKS:
-            return self._ask_draft(t, offer, r.DRAFT_AGAIN, again=key)
+            return await self._ask_draft(t, offer, r.DRAFT_AGAIN, again=key)
         if result == "invalido":
             draft.setdefault("unknown", []).append(key)
         flag_modified(offer, "draft")
         prefix = r.DRAFT_NOTED if result == "ok" else r.DRAFT_SKIPPED.format(advisor=r.advisor())
-        return self._ask_draft(t, offer, prefix)
+        return await self._ask_draft(t, offer, prefix)
 
-    def _ask_draft(self, t: Turn, offer: SellerOffer, prefix: str, again: str | None = None) -> Outcome:
-        """The next question of the checklist (or `again`, the same one), or the advisor gets the project."""
+    async def _ask_draft(self, t: Turn, offer: SellerOffer, prefix: str, again: str | None = None) -> Outcome:
+        """The next question of the checklist (or `again`, the same one), or the advisor gets the project. Then the
+        next project of theirs waiting for its questions, if they sent several at once."""
         state, draft = t.state, offer.draft
         items = to_ask(draft)
         item = next((i for i in items if i.key == again), None) if again else (items[0] if items else None)
@@ -449,8 +497,14 @@ class DialogueManager:
             offer.draft_status, offer.draft_updated_at = "lista", t.now
             state.brochure_offer = state.project_field = None
             flag_modified(offer, "draft")
-            return Outcome(Draft("borrador_listo", prefix + r.DRAFT_DONE.format(advisor=r.advisor()), rephrase=False),
-                           ready_offer=offer.id)
+            text = prefix + r.DRAFT_DONE.format(advisor=r.advisor())
+            following = await self._waiting_draft(t, offer.id)
+            if following is None:
+                return Outcome(Draft("borrador_listo", text, rephrase=False), ready_offer=offer.id)
+            after = await self._ask_draft(t, following, self._draft_intro(following))
+            ready = [offer.id] + ([after.ready_offer] if after.ready_offer else []) + after.also_ready
+            return Outcome(Draft(after.draft.kind, f"{text}\n\n{after.draft.text}", rephrase=False),
+                           ready_offer=ready[0], also_ready=ready[1:])
         draft.setdefault("asked", {})[item.key] = draft["asked"].get(item.key, 0) + 1
         flag_modified(offer, "draft")
         offer.draft_status, offer.draft_updated_at = "preguntando", t.now

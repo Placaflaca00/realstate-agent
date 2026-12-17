@@ -7,9 +7,13 @@ against the PDF and builds the listings. Every price, area and unit code the AI 
 part of the price list that does not pass is read again, once, by a careful model. A price written in the PDF may still
 be another figure of its row (the down payment): each one is checked against the unit's payments and its typology's
 price per m², and a doubtful unit is left out for the advisor to check (`doubtful_prices`). What is still missing is
-asked to the sender (services/project_checklist.py)."""
+asked to the sender (services/project_checklist.py).
+
+Photos: the code keeps only what each image shows on its page and leaves out plain backgrounds, logos, watermarks and
+repeated images (`extract_photos`); then the vision model says which of the rest are no photo either (`check_photos`)."""
 import asyncio
 import bisect
+import hashlib
 import io
 import logging
 import re
@@ -22,8 +26,9 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pypdfium2 as pdfium
-from PIL import Image
+from PIL import Image, ImageStat
 
+from ..ai.project_reader import NOT_PHOTOS
 from ..core.config import settings
 from .documents import ROOT, ROWS_PER_PAGE, sheet_rows
 from .photos import fingerprint
@@ -37,6 +42,11 @@ MAX_BROCHURE_PAGES = 80            # spread over the brochure when it has more
 PAGE_TEXT_CHARS = 1500
 LIST_CHUNK_CHARS = 3500            # pages of a price list read together (the AI's answer stays short and exact)
 PHOTO_MIN_PX, PHOTO_MAX_PX = 450, 1600
+PHOTOS_PER_PAGE = 2
+ALPHA_SEEN, ALPHA_SOLID = 8, 200   # a pixel of an image shows from this alpha on, and hides the page from this one
+MIN_SOLID = 0.3                    # an image that hides less of its page is a logo or a watermark laid over it
+PLAIN_STDDEV = 15                  # a photo's brightness varies more (a real brochure's flattest photo: 41; its backgrounds: 4)
+CHECK_PX, CHECK_CHUNK = 512, 40    # the photos as the vision model sees them, so many at a time
 MAX_SHARED_PHOTOS, MAX_OWN_PHOTOS = 8, 4
 CAREFUL_WHEN_WRONG = 0.1           # a part with more than this share of units not found in the PDF is read again
 NUMBER = re.compile(r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?")
@@ -47,6 +57,13 @@ MONTHS = {"enero": 1, "ene": 1, "janeiro": 1, "jan": 1, "febrero": 2, "feb": 2, 
           "outubro": 10, "out": 10, "noviembre": 11, "nov": 11, "novembro": 11, "diciembre": 12, "dic": 12,
           "dezembro": 12, "dez": 12}
 PHOTO_KINDS = ("tapa", "fachada", "interior", "amenity", "planta")
+# What a tower sells apart from its homes is never a typology of its own: its units become lines of the project's
+# "aparte" (spec["extras"]), as the official projects have them ("Cocheras: USD 14.500 ...").
+SOLD_APART = re.compile(r"\b(cocheras?|estacionamientos?|est|garages?|garajes?|garagem|vagas?|parking|bauleras?|box|"
+                        r"boxes|trasteros?|storage)\b")
+WORD = re.compile(r"[a-z]{4,}")
+WRITTEN_SHARE = 0.75  # of a line's words, at least this many are in the document when the AI copied it from there
+PAYMENT_KIND = re.compile(r"entrega|anticipo|entrada|cuota|parcela|refuerzo|posesi|saldo|reserva|contado|financ")
 
 
 @dataclass
@@ -105,6 +122,15 @@ def read_pages(data: bytes, longest_px: int, most: int | None = None, text_chars
         document.close()
 
 
+def pdf_text(data: bytes) -> str:
+    """All the text of a PDF, every page whole (CPU-bound)."""
+    document = pdfium.PdfDocument(data)
+    try:
+        return " ".join(_clean(page.get_textpage().get_text_bounded()) for page in document)
+    finally:
+        document.close()
+
+
 def kind_of(data: bytes) -> str:
     """What a price list came as, by its first bytes: "pdf", "foto" (a photo or screenshot) or "hoja" (an Excel or a
     CSV: services/documents.py)."""
@@ -130,41 +156,126 @@ def list_pages(data: bytes, longest_px: int) -> list[Page]:
             for number, start in enumerate(range(0, len(lines), ROWS_PER_PAGE), start=1)]
 
 
+def visible_photo(image: Image.Image) -> tuple[Image.Image | None, str | None]:
+    """What an image of the PDF shows on its page: only its visible part, what is see-through made white (taken as
+    it came, it turned into black bands). None, and why, when it is no photo: a logo or a watermark laid over the page
+    (mostly see-through), a plain background, or a small piece of a larger image."""
+    if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+        image = image.convert("RGBA")
+        alpha = image.getchannel("A")
+        box = alpha.point(lambda value: 255 if value > ALPHA_SEEN else 0).getbbox()
+        if box is None:
+            return None, "invisible"
+        image, alpha = image.crop(box), alpha.crop(box)
+        if sum(alpha.histogram()[ALPHA_SOLID:]) < MIN_SOLID * image.size[0] * image.size[1]:
+            return None, "logo o marca de agua"
+        solid = Image.new("RGB", image.size, "white")
+        solid.paste(image.convert("RGB"), mask=alpha)
+        image = solid
+    else:
+        image = image.convert("RGB")
+    if min(image.size) < PHOTO_MIN_PX:
+        return None, "un pedazo chico"
+    if ImageStat.Stat(image.convert("L")).stddev[0] < PLAIN_STDDEV:
+        return None, "fondo liso"
+    return image, None
+
+
+@dataclass
+class _Found:
+    page: int
+    index: int        # its place among the page's images: the file's name, the same every time it is taken out
+    label: dict
+    source: str       # the image's own pixels: the same file used on two pages, whatever part of it each one shows
+    area: int         # how much of it shows
+    mark: str         # what it looks like (two files of the same picture)
+    jpeg: bytes
+
+
 def extract_photos(data: bytes, folder: Path, pages: dict[int, dict]) -> list[dict]:
     """The photos inside the brochure, from the pages that show the project (`pages`: number -> {"muestra",
-    "tipologia"} as the AI read them), largest first on each page. A page that is one big image (an exported brochure)
-    is rendered whole. Logos, icons and repeated images are left out (CPU-bound: run it in a thread)."""
+    "tipologia"} as the AI read them), the largest two of each page; a page drawn without images is rendered whole.
+    Only what each image shows on its page is kept (`visible_photo`), and an image the brochure uses more than once
+    is kept where it shows largest (a collage's slice gives way to the whole photo). CPU-bound: run it in a thread."""
     folder.mkdir(parents=True, exist_ok=True)
     document = pdfium.PdfDocument(data)
-    photos, seen = [], set()
+    found, left_out = [], Counter()
     try:
         for number, label in sorted(pages.items()):
             if label["muestra"] not in PHOTO_KINDS or not 0 < number <= len(document):
                 continue
-            page = document[number - 1]
-            images = []
-            for obj in page.get_objects(filter=(pdfium.raw.FPDF_PAGEOBJ_IMAGE,), max_depth=3):
+            page, images, drawn = document[number - 1], [], True
+            for index, obj in enumerate(page.get_objects(filter=(pdfium.raw.FPDF_PAGEOBJ_IMAGE,), max_depth=3),
+                                        start=1):
                 try:
-                    image = obj.get_bitmap(render=True).to_pil()
+                    shown = obj.get_bitmap(render=True).to_pil()
+                    if min(shown.size) < PHOTO_MIN_PX:
+                        continue
+                    drawn = False
+                    source = hashlib.sha1(obj.get_bitmap(render=False).to_pil().convert("RGB").tobytes()).hexdigest()
                 except pdfium.PdfiumError:
                     continue
-                if min(image.size) >= PHOTO_MIN_PX:
-                    images.append(image)
-            if not images:
-                images = [page.render(scale=PHOTO_MAX_PX / max(page.get_size())).to_pil()]
-            for image in sorted(images, key=lambda i: -i.size[0] * i.size[1])[:2]:
-                image = image.convert("RGB")
-                mark = fingerprint(image)
-                if mark in seen:
-                    continue
-                seen.add(mark)
-                name = f"p{number:02d}-{len(photos) + 1}.jpg"
-                (folder / name).write_bytes(_jpeg(image, PHOTO_MAX_PX, quality=85))
-                photos.append({"file": name, "page": number, "muestra": label["muestra"],
-                               "tipologia": label.get("tipologia")})
-        return photos
+                image, why = visible_photo(shown)
+                if image is None:
+                    left_out[why] += 1
+                else:
+                    images.append((index, image, source))
+            if drawn:
+                image, why = visible_photo(page.render(scale=PHOTO_MAX_PX / max(page.get_size())).to_pil())
+                images = [(0, image, f"página {number}")] if image is not None else []
+                if image is None:
+                    left_out[why] += 1
+            for index, image, source in images:
+                found.append(_Found(number, index, label, source, image.size[0] * image.size[1], fingerprint(image),
+                                    _jpeg(image, PHOTO_MAX_PX, quality=85)))
     finally:
         document.close()
+    largest = {}
+    for item in found:
+        if item.source not in largest or item.area > largest[item.source].area:
+            largest[item.source] = item
+    photos, seen, per_page = [], set(), Counter()
+    for item in sorted(found, key=lambda i: (i.page, -i.area)):
+        if largest[item.source] is not item or item.mark in seen or per_page[item.page] >= PHOTOS_PER_PAGE:
+            left_out["repetida" if largest[item.source] is not item or item.mark in seen else "de sobra"] += 1
+            continue
+        seen.add(item.mark)
+        per_page[item.page] += 1
+        name = f"p{item.page:02d}-{item.index}.jpg"
+        (folder / name).write_bytes(item.jpeg)
+        photos.append({"file": name, "page": item.page, "muestra": item.label["muestra"],
+                       "tipologia": item.label.get("tipologia")})
+    if left_out:
+        logger.info("brochure photos: %s kept, left out %s", len(photos), dict(left_out))
+    return photos
+
+
+async def check_photos(reader, folder: Path, photos: list[dict]) -> list[dict]:
+    """The vision model looks at the photos the code kept and says what each one is: one that is no photo (a logo, a
+    background, a map, a text the code could not tell from a photo) is left out and its file deleted. It only takes
+    photos out, never adds or relabels one; without its answer, every photo stays."""
+    ask = getattr(reader, "photos", None)
+    if ask is None or not photos:
+        return photos
+    def small(chunk: list[dict]) -> list[bytes]:
+        shown = []
+        for photo in chunk:
+            with Image.open(folder / photo["file"]) as image:
+                shown.append(_jpeg(image, CHECK_PX))
+        return shown
+
+    out = {}
+    for start in range(0, len(photos), CHECK_CHUNK):
+        chunk = photos[start:start + CHECK_CHUNK]
+        reading = await ask(await asyncio.to_thread(small, chunk))
+        for answer in (reading.fotos if reading else []):
+            if 1 <= answer.n <= len(chunk) and answer.es in NOT_PHOTOS:
+                out[chunk[answer.n - 1]["file"]] = answer.es
+    for name in out:
+        (folder / name).unlink(missing_ok=True)
+    if out:
+        logger.info("brochure photos left out by the vision model: %s", out)
+    return [p for p in photos if p["file"] not in out]
 
 
 def _readings(token: str) -> set[float]:
@@ -253,12 +364,64 @@ def skipped_amounts(units: list[dict], rows: list[tuple[float, set[float]]]) -> 
     return sum(not snap(amount, given)[1] for amount in written), len(written)
 
 
+SAME_CODE_ROWS = 3  # codes shared by units of different sizes this many times: the list's way, not a misreading
+GROUP = re.compile(r"(?:\d+\s*-\s*)?(\d{1,3}(?:\.\d{1,3})+)")
+
+
 def unique_codes(units: list[dict]) -> None:
-    """A list that writes the floor and the unit apart ("10", "A") leaves the same code on every floor: 10A."""
+    """A list that writes the floor and the unit apart ("10", "A") leaves the same code on every floor: 10A. A list
+    with no unit codes, one row for each floor and size ("Nivel 5, 28 m²", "Nivel 5, 35,36 m²"), or two blocks with
+    the same numbers (apartments and offices), leaves one code to units of different sizes, on floor after floor:
+    each takes its size, "5 (28 m²)". Once or twice it is a misreading, and stays a problem of the list."""
     counts = Counter(unit["code"] for unit in units)
     for unit in units:
         if counts[unit["code"]] > 1 and unit["floor"] is not None and not unit["code"].startswith(str(unit["floor"])):
             unit["code"] = f"{unit['floor']}{unit['code']}"
+    alike: dict[str, list[dict]] = {}
+    for unit in units:
+        alike.setdefault(unit["code"], []).append(unit)
+    told = {}  # code: what tells its units apart, their size or (two blocks of one size) their typology
+    for code, mine in alike.items():
+        if len(mine) > 1 and len({round(u["area_m2"] or 0, 2) for u in mine}) == len(mine) and all(
+                u["area_m2"] for u in mine):
+            told[code] = "size"
+        elif len(mine) > 1 and len({fold(plain_name(u["typology"])) for u in mine}) == len(mine):
+            told[code] = "typology"
+    if len(told) < SAME_CODE_ROWS:
+        return
+    for unit in units:
+        if told.get(unit["code"]) == "size":
+            unit["code"] = f"{unit['code']} ({area_text(unit['area_m2'], None)})"
+        elif told.get(unit["code"]) == "typology":
+            unit["code"] = f"{unit['code']} {plain_name(unit['typology'])}"[:20].strip()
+
+
+def expand_groups(units: list[dict]) -> list[dict]:
+    """A row for several units of one floor, alike in size and price ("7.8.9.10.13.14": units 7, 8, 9, 10, 13 and 14
+    of floor 7) is one unit each: 7-7, 7-8... Only a group written on several floors, its numbers going up, and not
+    the unit's size: "2.1" alone, or "35.36" of 35,36 m², is not one."""
+    def numbers(unit: dict) -> list[str] | None:
+        match = GROUP.fullmatch(unit["code"].strip())
+        if not match or unit["floor"] is None:
+            return None
+        found = match.group(1).split(".")
+        if any(n != str(int(n)) for n in found) or [int(n) for n in found] != sorted({int(n) for n in found}):
+            return None
+        size = len(found) == 2 and unit["area_m2"] and abs(float(match.group(1)) - unit["area_m2"]) < 0.01
+        return None if size else found
+
+    floors: dict[str, set] = {}
+    for unit in units:
+        if numbers(unit):
+            floors.setdefault(".".join(numbers(unit)), set()).add(unit["floor"])
+    expanded = []
+    for unit in units:
+        found = numbers(unit)
+        if found and len(floors[".".join(found)]) > 1:
+            expanded += [unit | {"code": f"{unit['floor']}-{number}"} for number in found]
+        else:
+            expanded.append(unit)
+    return expanded
 
 
 COVER_SCALE = 2          # page render to look at a number's pixels (144 dpi)
@@ -439,7 +602,25 @@ WHOLE_RANGE = (0.5, 2.0)   # without floors, against the whole typology (47th To
 
 
 def paid(unit: dict) -> float:
-    return sum(p["monto"] * (p.get("cantidad") or 1) for p in unit["payment"])
+    """What a unit's payments add up to. A list that gives several plans of the same kind of payment ("24 cuotas",
+    "36 cuotas", "48 cuotas") gives choices, not payments one after another: of those, the plan whose total comes
+    closest to the price is counted. Payments of different kinds (refuerzos and cuotas) add up."""
+    payments = unit["payment"]
+    plans: dict[str, list[float]] = {}
+    total = 0.0
+    for payment in payments:
+        amount = payment["monto"] * (payment.get("cantidad") or 1)
+        kind = _payment_kind(payment["concepto"] or "") if (payment.get("cantidad") or 1) > 1 else None
+        if kind:
+            plans.setdefault(kind, []).append(amount)
+        else:
+            total += amount
+    for amounts in plans.values():
+        if len(amounts) == 1 or not unit.get("price"):
+            total += sum(amounts)
+    for amounts in (a for a in plans.values() if len(a) > 1 and unit.get("price")):
+        total += min(amounts, key=lambda amount: abs(total + amount - unit["price"]))
+    return total
 
 
 def _area_key(units: list[dict]) -> str:
@@ -526,6 +707,93 @@ def _chunks(pages: list[Page]) -> list[list[Page]]:
     return chunks + ([current] if current else [])
 
 
+def sold_apart(typology: str | None) -> bool:
+    """A parking space or a storage room: sold apart, not a home or an office of the project."""
+    return bool(SOLD_APART.search(fold(typology or "")))
+
+
+def apart_lines(units: list[dict]) -> list[str]:
+    """One line for each kind of what is sold apart, from its units: its name, size and price ("Cochera auto
+    (12,5 m²): USD 9.800"). How many are left is not written: that changes."""
+    lines = []
+    for name in dict.fromkeys(unit["typology"] for unit in units):
+        mine = [unit for unit in units if unit["typology"] == name]
+        areas = sorted(unit["area_m2"] for unit in mine if unit["area_m2"])
+        prices = sorted(unit["price"] for unit in mine if unit["price"])
+        size = f" ({area_text(areas[0], areas[-1])})" if areas else ""
+        currency = mine[0]["currency"]
+        price = "" if not prices else f": {money(prices[0], currency)}" if prices[0] == prices[-1] else (
+            f": {money(prices[0], currency)} a {money(prices[-1], currency)}")
+        lines.append(f"{name}{size}{price}")
+    return lines
+
+
+def written_in(line: str, text: str) -> bool:
+    """A line the AI says it copied from the document (a condition) is there: most of its words, by their stem
+    ("incluyen" is in "incluido"), and each of its numbers. A note of its own about the reading is not."""
+    stems = {word[:5] for word in WORD.findall(fold(text))}
+    words = WORD.findall(fold(line))
+    numbers = amounts_in(text)
+    return (sum(word[:5] in stems for word in words) >= WRITTEN_SHARE * len(words)
+            and all(_readings(token) & numbers for token in NUMBER.findall(line) if _readings(token)))
+
+
+def copied_lines(lines: list[str], text: str) -> list[str]:
+    """The lines the document does say. A document without text (a photo, a scan) cannot be checked: they stay, and
+    its list is unverified anyway."""
+    if len(text) < 40:
+        return lines
+    kept = [line for line in lines if written_in(line, text)]
+    if len(kept) < len(lines):
+        logger.info("lines the document does not say, left out: %s", [line for line in lines if line not in kept])
+    return kept
+
+
+def distinct_lines(lines: list[str]) -> list[str]:
+    """Each line once, whatever its case or final period."""
+    return list({fold(line).strip(" .;"): line for line in reversed(lines)}.values())[::-1]
+
+
+def _payment_kind(line: str) -> str | None:
+    kind = PAYMENT_KIND.search(fold(line))
+    return kind.group(0) if kind else None
+
+
+def distinct_payments(lines: list[str]) -> list[str]:
+    """A payment plan without a step written twice ("Entrega 25%" and "25% de entrega": the same kind with the
+    same numbers). The longer wording stays, where the first one was."""
+    kept, where = [], {}
+    for line in distinct_lines(lines):
+        numbers = tuple(sorted(re.sub(r"[.,]", "", token) for token in NUMBER.findall(line)))
+        key = (_payment_kind(line), numbers) if _payment_kind(line) and numbers else None
+        if key in where:
+            kept[where[key]] = max(kept[where[key]], line, key=len)
+            continue
+        if key:
+            where[key] = len(kept)
+        kept.append(line)
+    return kept
+
+
+def one_plan(plans: list[list[str]]) -> list[str]:
+    """The payment plan once, from the plans each part of a list (and the brochure) wrote, often the same one in
+    other words. The fullest is taken whole; another only adds a kind of payment it does not have."""
+    plans = sorted((distinct_payments(plan) for plan in plans if plan), key=lambda p: (len(p), sum(map(len, p))),
+                   reverse=True)
+    kept, kinds = [], set()
+    for plan in plans:
+        kept += [line for line in plan if line not in kept and (_payment_kind(line) or "") not in kinds]
+        kinds |= {_payment_kind(line) for line in plan if _payment_kind(line)}
+    return distinct_lines(kept)
+
+
+def apart_conditions(lines: list[str]) -> tuple[list[str], list[str]]:
+    """Conditions that are the price of something sold apart ("Cocheras USD 14.500 (1er Nivel)") are lines of the
+    project's "aparte", not conditions: (conditions, apart)."""
+    apart = [line for line in lines if sold_apart(line) and any(n >= 100 for n in amounts_in(line))]
+    return [line for line in lines if line not in apart], apart
+
+
 async def read_price_list(reader, files: list[bytes], presented: list[str]) -> dict:
     """All the units of a price list (one file or several: PDF, Excel, CSV or a photo), part by part and in parallel.
     Each part is checked against its own pages: what a PDF page shows settles what the AI read (settle_units), then
@@ -555,12 +823,13 @@ async def read_price_list(reader, files: list[bytes], presented: list[str]) -> d
         return best or {"reading": None, "units": [], "wrong": [], "skipped": 0, "settled": [], "by": None,
                         "failed": numbers}
 
-    jobs = []
+    jobs, texts = [], []
     for data in files:
         pages = await asyncio.to_thread(list_pages, data, LIST_PX)
+        texts += [page.text for page in pages]
         jobs += [part(data, chunk) for chunk in _chunks(pages)]
     parts = await asyncio.gather(*jobs)
-    units = [unit for result in parts for unit in result["units"]]
+    units = expand_groups([unit for result in parts for unit in result["units"]])
     unique_codes(units)
     currency = Counter(u["currency"] for u in units if u["price"]).most_common(1)
     for unit in units:  # a list is in one currency: a row the AI read otherwise follows the rest
@@ -572,6 +841,8 @@ async def read_price_list(reader, files: list[bytes], presented: list[str]) -> d
             continue
         seen.add(unit["code"])
         kept.append(unit)
+    apart = [unit for unit in kept if sold_apart(unit["typology"])]
+    kept = [unit for unit in kept if not sold_apart(unit["typology"])]
     for result in parts:
         problems += result["wrong"]
         if result["skipped"]:
@@ -579,13 +850,15 @@ async def read_price_list(reader, files: list[bytes], presented: list[str]) -> d
         if result.get("failed"):
             problems.append(f"No pude leer las páginas {', '.join(map(str, result['failed']))} de la lista")
     readings = [r["reading"] for r in parts if r["reading"]]
-    return {"units": kept, "problems": problems, "typologies": [t for r in readings for t in r.tipologias],
-            "matched": unify_typologies(kept, presented),
+    return {"units": kept, "problems": problems,
+            "typologies": [t for r in readings for t in r.tipologias if not sold_apart(t.nombre)],
+            "matched": unify_typologies(kept, presented), "extras": apart_lines(apart),
             "settled": [line for r in parts for line in r["settled"]],
             "name": next((r.nombre_lista for r in readings if r.nombre_lista), None),
             "validity": next((r.vigencia for r in readings if r.vigencia), None),
-            "payment_plan": list(dict.fromkeys(line for r in readings for line in r.forma_pago)),
-            "conditions": list(dict.fromkeys(line for r in readings for line in r.condiciones)),
+            "payment_plan": one_plan([r.forma_pago for r in readings]),
+            "conditions": copied_lines(distinct_lines([line for r in readings for line in r.condiciones]),
+                                       " ".join(texts)),
             "read_by": sorted({r["by"] for r in parts if r["by"]}),
             "unverified": any(r.get("unverified") and r["units"] for r in parts)}
 
@@ -686,14 +959,17 @@ def build_spec(name: str, brochure, listed: dict | None, photos: list[dict], tod
     delivery = month_of(b.entrega) if b and b.entrega else None
     stage = (b.etapa if b else None) or ("en_pozo" if delivery and delivery > today else None)
     validity = listed.get("validity") if listed else None
+    conditions, apart = apart_conditions(distinct_lines(((b.condiciones if b else []) or [])
+                                                        + (listed or {}).get("conditions", [])))
     shared = [p for p in photos if p["muestra"] in ("tapa", "fachada", "amenity", "interior") and not p["tipologia"]]
     shared.sort(key=lambda p: ("fachada", "tapa", "amenity", "interior").index(p["muestra"]))
     spec = {
         "name": name[:160], "developer": b.desarrolladora if b else None,
         "description": (b.descripcion if b else None) or "",
-        "payment_plan": list(dict.fromkeys(((b.forma_pago if b else []) or []) + (listed or {}).get("payment_plan", []))),
-        "conditions": list(dict.fromkeys(((b.condiciones if b else []) or []) + (listed or {}).get("conditions", []))),
-        "extras": (b.extras if b else []) or [], "construction": b.obra if b else None, "agent_notes": "",
+        "payment_plan": one_plan([(b.forma_pago if b else []) or [], (listed or {}).get("payment_plan", [])]),
+        "conditions": conditions,
+        "extras": distinct_lines(((b.extras if b else []) or []) + (listed or {}).get("extras", []) + apart),
+        "construction": b.obra if b else None, "agent_notes": "",
         "operation": "venta", "stage": stage, "delivery": delivery.isoformat() if delivery else None,
         "delivery_text": b.entrega if b else None,
         "price_list": {"name": (listed or {}).get("name"), "validity_text": validity,
@@ -707,7 +983,8 @@ def build_spec(name: str, brochure, listed: dict | None, photos: list[dict], tod
         "shared_photos": [p["file"] for p in shared[:MAX_SHARED_PHOTOS]],
         "typologies": [],
     }
-    names = list(dict.fromkeys(unit["typology"] for unit in units)) or [t.nombre for t in (b.tipologias if b else [])]
+    names = list(dict.fromkeys(unit["typology"] for unit in units)) or [
+        t.nombre for t in (b.tipologias if b else []) if not sold_apart(t.nombre)]
     listed_types = {fold(t.nombre): t for t in (listed or {}).get("typologies", [])}
     for typology in names:
         mine = [unit for unit in units if unit["typology"] == typology]
@@ -764,8 +1041,10 @@ async def draft_project(reader, maps, offer_id, name: str, brochure: tuple[str, 
         pages = await asyncio.to_thread(read_pages, brochure[1], BROCHURE_PX, MAX_BROCHURE_PAGES, PAGE_TEXT_CHARS)
         reading = await reader.brochure(pages, brochure[0])
         if reading:
+            reading.condiciones = copied_lines(reading.condiciones, await asyncio.to_thread(pdf_text, brochure[1]))
             labels = {p.pagina: p.model_dump() for p in reading.paginas}
-            photos = await asyncio.to_thread(extract_photos, brochure[1], folder, labels)
+            photos = await check_photos(reader, folder, await asyncio.to_thread(extract_photos, brochure[1], folder,
+                                                                                labels))
     if lists:
         listed = await read_price_list(reader, lists, [t.nombre for t in reading.tipologias] if reading else [])
     spec, units = build_spec(name, reading, listed, photos, today)

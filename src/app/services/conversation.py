@@ -87,6 +87,8 @@ class TurnResult:
     question_id: UUID | None = None  # a question for the advisor: she gets it on Telegram, to answer by replying
     cards: list = field(default_factory=list)  # after the reply, one message each: a result's photos and card, a pin
     closing: str = ""  # after the cards: the question that ends them
+    also_read: list = field(default_factory=list)   # other projects sent at once: read them too (step 2)
+    also_ready: list = field(default_factory=list)  # other projects complete in this turn: the advisor gets them
 
     @property
     def text(self) -> str:
@@ -251,7 +253,8 @@ class ConversationService:
         return TurnResult(reply, lead.id, intent, outcome.draft.kind, outcome.photos,
                           outcome.visit.id if outcome.visit else None, notify, written,
                           outcome.offer.id if outcome.offer else None, outcome.card_photo, outcome.offer_update,
-                          outcome.draft_offer, outcome.ready_offer, outcome.question, outcome.cards, closing)
+                          outcome.draft_offer, outcome.ready_offer, outcome.question, outcome.cards, closing,
+                          outcome.also_read, outcome.also_ready)
 
     async def _context(self, t: Turn) -> dict:
         """What the AI needs to understand references ("la primera", "el de las 10", "sí"). References only: no
