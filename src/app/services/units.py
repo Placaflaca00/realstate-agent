@@ -7,6 +7,7 @@ when all are. An agent's draft or withdrawn listing stays as the agent left it.
 
 Prices are written down per unit: when the cheapest unit is sold, the "desde" goes up, and when a reservation falls
 through it goes back down, and neither is a price drop. Only a unit whose own price changed is (outreach.price_drop)."""
+import re
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,10 @@ from ..models import Property, PropertyPriceHistory, PropertyStatusHistory, Prop
 KEPT_BY_AGENT = ("borrador", "retirada")
 DETAILED_UNITS = 20  # up to this many units for sale: each one with its payment; more: one short line each
 LISTED_UNITS = 80
+# A price list with one row per floor and size, and no unit numbers (Oliva): how many units of that size the floor has,
+# in the row's details. How many are left is not known, so nobody is told a number (by_floor).
+BY_FLOOR = "unidades por piso"
+OTHER_PLAN = re.compile(r"(\d+) cuotas")  # in a unit's details: the instalments of the plans it can also be paid with
 
 
 def units_of(prop: Property) -> list[PropertyUnit]:
@@ -32,6 +37,16 @@ def project_of(prop: Property):
 
 def for_sale(prop: Property) -> list[PropertyUnit]:
     return [unit for unit in units_of(prop) if unit.status == "disponible" and unit.price]
+
+
+def by_floor(prop: Property) -> bool:
+    """Its list gives one price per floor, not one per unit: which floors are for sale is known, how many units is not."""
+    return any(BY_FLOOR in (unit.details or {}) for unit in units_of(prop))
+
+
+def units_left(prop: Property) -> int | None:
+    """How many units are for sale; None when it is not known (no units loaded, or a list by floor)."""
+    return None if not units_of(prop) or by_floor(prop) else len(for_sale(prop))
 
 
 def refresh_listing(session: AsyncSession, prop: Property, actor: str = "unidades") -> None:
@@ -92,7 +107,8 @@ def floors(units: list[PropertyUnit]) -> str | None:
 
 
 def payment_text(unit: PropertyUnit) -> str | None:
-    """ "entrega USD 7.956, 3 refuerzos de USD 2.652, posesión USD 5.304 y 46 cuotas de USD 692" """
+    """ "entrega USD 7.956, 3 refuerzos de USD 2.652, posesión USD 5.304 y 46 cuotas de USD 692", and the other plans
+    to choose from: "; o 24 de USD 1.576, 48 de USD 800, 60 de USD 661" """
     parts = []
     for part in unit.payment or []:
         amount = money(part["monto"], unit.currency)
@@ -100,13 +116,17 @@ def payment_text(unit: PropertyUnit) -> str | None:
         parts.append(f"{times} {part['concepto']} de {amount}" if times and times > 1 else f"{part['concepto']} {amount}")
     if not parts:
         return None
-    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " y " + parts[-1]
+    text = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " y " + parts[-1]
+    others = [(int(match[1]), amount) for key, amount in (unit.details or {}).items() if (match := OTHER_PLAN.fullmatch(key))]
+    if others:
+        text += "; o " + ", ".join(f"{times} de {money(amount, unit.currency)}" for times, amount in sorted(others))
+    return text
 
 
-def unit_line(unit: PropertyUnit, with_payment: bool) -> str:
+def unit_line(unit: PropertyUnit, with_payment: bool, named: bool = True) -> str:
     parts = [f"piso {unit.floor}" if unit.floor is not None else None, unit.orientation, area(unit.area_m2),
              money(unit.price, unit.currency)]
-    text = f"{unit.code}: " + ", ".join(p for p in parts if p)
+    text = (f"{unit.code}: " if named else "") + ", ".join(p for p in parts if p)
     if with_payment and (plan := payment_text(unit)):
         text += f" ({plan})"
     return text
@@ -130,11 +150,12 @@ def summary(prop: Property, today: date) -> dict | None:
     if not units_of(prop):
         return None
     selling = sorted(for_sale(prop), key=lambda unit: (unit.price, unit.floor or 0, unit.code))
-    data = {"disponibles": len(selling), "pisos": floors(selling),
+    rows = by_floor(prop)  # each one is a floor: it has no unit number to say, and is not counted as one unit
+    data = {"por_piso": rows or None, "disponibles": None if rows else len(selling), "pisos": floors(selling),
             "superficies": span([unit.area_m2 for unit in selling], area),
             "precios": span([unit.price for unit in selling], lambda v: money(v, selling[0].currency)) if selling else None}
     detailed = len(selling) <= DETAILED_UNITS
-    data["lista"] = [unit_line(unit, detailed) for unit in selling[:LISTED_UNITS]]
+    data["lista"] = [unit_line(unit, detailed, named=not rows) for unit in selling[:LISTED_UNITS]]
     if len(selling) > LISTED_UNITS:
         data["lista"].append(f"y {len(selling) - LISTED_UNITS} más")
     if price_list_expired(prop, today):

@@ -13,7 +13,7 @@ from sqlalchemy import select
 from test_outreach import NOW, looked_at, quiet, rules
 
 from app.core.config import settings
-from app.dialogue import facts, replies
+from app.dialogue import facts, replies, replies_pt
 from app.models import (
     Project,
     Property,
@@ -140,6 +140,29 @@ async def test_the_bot_tells_the_units_left_the_payment_plan_and_the_other_typol
     assert "• Quedan 2 unidades: pisos 12, 14, 28 m², de USD 53.043 a USD 55.000" in full
     assert "• Forma de pago: Entrega del 15%, El saldo en 46 cuotas" in full and "• Aparte: Cocheras: USD 15.000" in full
     assert "Así se paga" in replies.payment_plan(data) and "la unidad 12A" in replies.payment_plan(data)
+
+
+async def test_a_list_with_one_row_per_floor_never_says_how_many_units_are_left(session, tenant):
+    rows = [unit(f"PISO {n} (28 M²)", 50_000 + n, floor=n, payment=[{"concepto": "entrega", "monto": 10_000},
+                                                                  {"concepto": "cuotas", "monto": 1_111, "cantidad": 36}])
+            for n in (5, 7)]
+    for row in rows:
+        row.details = {"24 cuotas": 1_667, "48 cuotas": 847, "60 cuotas": 699, "unidades por piso": 6}
+    prop = await typology(session, tenant, rows)
+    other = await typology(session, tenant, [unit("12H", 80_993)], code="PROP-002", name="1 dormitorio", project=prop.project)
+
+    assert "unidades_disponibles" not in facts.card(prop) and facts.card(other)["unidades_disponibles"] == 1
+    assert "unidades_disponibles" not in facts.building([prop, other])  # part of it is not known
+    data = facts.details(prop)
+    assert "disponibles" not in data["unidades"]
+    assert data["unidades"]["lista"][0] == ("piso 5, 28 m², USD 50.005 (entrega USD 10.000 y 36 cuotas de USD 1.111; "
+                                            "o 24 de USD 1.667, 48 de USD 847, 60 de USD 699)")
+    assert "🔑 Hay en los pisos 5, 7 (un asesor te confirma cuáles quedan)" in replies.detail(data)
+    assert "• Hay por piso (un asesor te confirma cuáles quedan): pisos 5, 7, 28 m²" in replies.question_fallback(data)
+    assert "Por ejemplo, piso 5, 28 m²" in replies.payment_plan(data)
+    assert "🔑 Tem nos andares 5, 7 (um assessor te confirma quais restam)" in replies_pt.detail(data)
+    assert "• Tem por andar (um assessor te confirma quais restam): andares 5, 7" in replies_pt.question_fallback(data)
+    assert "Por exemplo, piso 5, 28 m²" in replies_pt.payment_plan(data)
 
 
 async def test_after_the_price_list_expires_an_agent_confirms_the_prices(session, tenant):
@@ -463,3 +486,38 @@ def test_a_list_with_sold_rows_covered_by_a_word_is_read_and_its_arithmetic_chec
         price_lists.verona(save([["A", "401", "70,00", "110,00", "162.000,00", *free[3:], "N3-01"], *rows[1:]]))
     with pytest.raises(ValueError, match="piso 4"):
         price_lists.verona(save(rows[:-1]))
+
+
+def test_a_list_with_one_row_per_floor_and_size_is_read_with_its_four_plans(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    import price_lists
+
+    columns = (40, 80, 130, 180, 240, 280, 340, 390, 440, 490)
+    parking = ["1. 2. 3.", "EST", "", "9,000.0", "20%", "1,800.0", "300.0", "200.0", "152.0", "126.0"]
+    for_sale = ["5", "28.00", "1,000", "28,000.0", "20%", "5,600.0", "933.3", "622.2", "474.0", "391.5"]
+    homes = [parking, ["MONOAMBIENTE"], for_sale, ["6", "28.00", "1,010", "VENDIDO"], ["2 HABITACIONES, 2 BANOS"],
+             ["5", "54.81", "1,000", "54,810.0", "20%", "10,962.0", "1,827.0", "1,218.0", "928.0", "766.5"]]
+    offices = [["61,25 M2"], ["4", "61.25", "1,000", "61,250.0", "20%", "12,250.0", "2,041.7", "1,361.1", "1,037.0", "856.5"],
+               ["86,06 M2"], ["4", "86.06", "1,000", "86,060.0", "20%", "17,212.0", "2,868.7", "1,912.4", "1,457.0", "1,203.4"],
+               ["9", "86.06", "1,050", "20%", "0.0", "0.0", "0.0", "0.0", "0.0"]]
+
+    def save(rows):
+        doc = pymupdf.open()
+        page = doc.new_page()
+        for i, row in enumerate(rows):
+            for x, text in zip(columns, row, strict=False):
+                page.insert_text((x, 80 + i * 12), text, fontsize=7)
+        doc.save(tmp_path / "lista.pdf")
+        return tmp_path / "lista.pdf"
+
+    units = price_lists.oliva(save(homes))
+    assert [(u["code"], u["floor"], u["typology"], u["price"], u["status"]) for u in units] == [
+        ("PISO 5 (28 M²)", 5, "MONOAMBIENTE", 28000, "disponible"), ("PISO 6 (28 M²)", 6, "MONOAMBIENTE", None, "vendida"),
+        ("PISO 5 (54,81 M²)", 5, "2 HABITACIONES", 54810, "disponible")]
+    assert units[0]["payment"] == [{"concepto": "entrega", "monto": 5600, "cantidad": 1},
+                                   {"concepto": "cuotas", "monto": 622, "cantidad": 36}]
+    assert units[0]["details"] == {"24 cuotas": 933, "48 cuotas": 474, "60 cuotas": 392, "unidades por piso": 6}
+    # an office the plans do not have on that level, and one with no total, are not for sale
+    assert [(u["code"], u["details"]["unidades por piso"]) for u in price_lists.oliva(save(offices))] == [("PISO 4 (61,25 M²)", 2)]
+    with pytest.raises(ValueError, match="no cierran"):
+        price_lists.oliva(save([["MONOAMBIENTE"], [*for_sale[:3], "29,000.0", *for_sale[4:]]]))

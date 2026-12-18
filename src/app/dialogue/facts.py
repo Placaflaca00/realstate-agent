@@ -29,7 +29,7 @@ from ..services.property_search import (
 )
 from ..services.public_location import rounded_distance
 from ..services.scheduling import human
-from ..services.units import for_sale, from_price, money, project_facts, project_of, units_of
+from ..services.units import for_sale, from_price, money, project_facts, project_of, units_left, units_of
 from ..services.units import summary as units_summary
 from ..services.units import today as agency_today
 
@@ -105,7 +105,7 @@ def card(prop: Property, distances: list[str] | None = None) -> dict:
         data["en_pozo"] = True  # not built yet: sold to investors, delivered in `entrega`
         data["entrega"] = month_year(prop.delivery_date)
     if units_of(prop):  # a typology of a project: how many of its units are left
-        data["unidades_disponibles"] = len(for_sale(prop))
+        data["unidades_disponibles"] = units_left(prop)
         data["proyecto"] = project_of(prop).name if project_of(prop) else None
     return {key: value for key, value in data.items() if value not in (None, "", [])}
 
@@ -173,7 +173,8 @@ def building(props: list[Property], distances: list[str] | None = None, wanted: 
     if any(p.stage == "en_pozo" for p in props):
         data["en_pozo"], data["entrega"] = True, month_year(min(deliveries)) if deliveries else None
     if any(units_of(p) for p in props):
-        data["unidades_disponibles"] = sum(len(for_sale(p)) for p in props)
+        left = [units_left(p) for p in props]
+        data["unidades_disponibles"] = None if None in left else sum(left)
     if first.show_exact_address and first.address:
         data["direccion"] = first.address
     if project and project.construction:

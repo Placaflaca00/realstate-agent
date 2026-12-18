@@ -29,7 +29,7 @@ from app.core.db import SessionLocal
 from app.models import Project, Property, PropertyMedia, Tenant
 from app.services.photo_sets import listing_photos, own_photos
 from app.services.photos import local_file
-from app.services.units import area, for_sale, units_of
+from app.services.units import area, for_sale, units_left, units_of
 
 DEFAULT_OUT = Path(__file__).resolve().parents[2] / "realestate-catalog"
 LARGE, SMALL = 1400, 520  # px of the longest side: gallery / cards
@@ -90,7 +90,7 @@ def listing_json(prop: Property, pictures: list[dict], building: set[str]) -> di
         "code": prop.reference_code, "name": prop.typology or TYPE_NAMES.get(prop.property_type, prop.property_type),
         "title": prop.title, "type": TYPE_NAMES.get(prop.property_type, prop.property_type),
         "bedrooms": prop.bedrooms, "bathrooms": prop.bathrooms, "size": size_range(prop),
-        "available": len(for_sale(prop)) if units_of(prop) else None,
+        "available": units_left(prop),
         "features": [a for a in prop.amenities or [] if a not in building and "aparte" not in a],
         "description": prop.description or "", "photos": pictures, "telegram": telegram(prop.reference_code),
         "stage": prop.stage, "operation": prop.operation,

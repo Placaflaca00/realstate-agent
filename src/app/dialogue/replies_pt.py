@@ -479,8 +479,17 @@ def _size_line(item: dict) -> str | None:
     return "📐 " + " · ".join(parts) if parts else None
 
 
+def _floors(floors: str) -> str:
+    """ "no andar 4", "nos andares 5, 7, 9", "nos andares do 5 ao 21" """
+    if "," in floors or "al" in floors:
+        return "nos andares " + floors.replace("del ", "do ").replace(" al ", " ao ")
+    return f"no andar {floors}"
+
+
 def _units_left(item: dict) -> str | None:
     units = item.get("unidades") or {}
+    if units.get("por_piso") and units.get("pisos"):
+        return f"🔑 Tem {_floors(units['pisos'])} (um assessor te confirma quais restam)"
     left = units.get("disponibles", item.get("unidades_disponibles"))
     if not left:
         return None
@@ -520,6 +529,8 @@ def units_line(units: dict) -> str:
     """ "Restam 9 unidades: andares do 12 ao 22, 28 m², de USD 53.043 a USD 61.558" """
     count = units.get("disponibles", 0)
     head = "Resta 1 unidade" if count == 1 else f"Restam {count} unidades"
+    if units.get("por_piso"):
+        head = "Tem por andar (um assessor te confirma quais restam)"
     floors = units.get("pisos")
     if floors:
         floors = floors.replace("del ", "do ").replace(" al ", " ao ")
@@ -557,7 +568,8 @@ def payment_plan(item: dict) -> str:
         lines.append("Condições: " + "; ".join(item["condiciones"]) + ".")
     example = next((line for line in (item.get("unidades") or {}).get("lista", []) if "(" in line), None)
     if example:
-        lines.append(f"Por exemplo, a unidade {example}.")
+        which = "" if item["unidades"].get("por_piso") else "a unidade "
+        lines.append(f"Por exemplo, {which}{example}.")
     if (item.get("unidades") or {}).get("aviso"):
         lines.append(item["unidades"]["aviso"])
     return "\n".join(lines) + "\n\nQuer o plano de outra unidade, ver fotos ou agendamos uma visita?"

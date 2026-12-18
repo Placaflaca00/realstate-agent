@@ -248,7 +248,62 @@ def verona(pdf: Path) -> list[dict]:
     return units
 
 
-READERS = {"lapachos": lapachos, "tower47": tower47, "boqueron": boqueron, "modena": modena, "verona": verona}
+# ---------- Oliva Garden II and Oliva Business: one row per floor and size, without unit numbers ----------
+
+OLIVA_PLANS = (24, 36, 48, 60)  # instalments to choose from, after a 20% down payment
+OLIVA_UNITS = {28.0: 6, 35.36: 6, 54.81: 4, 57.84: 1, 61.25: 4, 86.06: 2, 87.39: 1, 90.88: 1, 95.88: 1}  # on each floor
+OLIVA_FEWER_UNITS = {(4, 61.25): 2}
+OLIVA_NOT_IN_THE_PLANS = {(4, 57.84), (4, 86.06)}  # priced in the list, but the floor plan of that level has none
+OLIVA_SECTION = re.compile(r"MONOAMBIENTE|1 HABITACION|2 HABITACIONES|\d+,\d+ M2")
+
+
+def oliva(pdf: Path) -> list[dict]:
+    """Columns: level, m², price per m², total, 20%, down payment, 24, 36, 48 and 60 instalments ("47,264.0"). A sold
+    row says VENDIDO instead (its text is there, in white); a row with no total is an office that level does not have.
+    A row is every unit of that size on the level, and the list does not say how many are left: how many the floor plan
+    draws goes in the unit's details. The list's arithmetic is checked row by row."""
+    import pymupdf
+
+    units, section = [], None
+    with pymupdf.open(pdf) as doc:
+        for page in doc:
+            rows: dict[int, list] = {}
+            for word in sorted(page.get_text("words"), key=lambda w: (w[1] + w[3]) / 2):
+                middle = (word[1] + word[3]) / 2
+                line = next((y for y in rows if abs(y - middle) < 3), middle)
+                rows.setdefault(line, []).append(word)
+            for line in rows.values():
+                row = [word[4] for word in sorted(line)]
+                if found := OLIVA_SECTION.match(" ".join(row)):
+                    section = found[0]
+                    continue
+                if section is None or not re.fullmatch(r"\d{1,2}", row[0]) or len(row) < 3:
+                    continue
+                level, area, per_m2 = int(row[0]), float(row[1]), float(row[2].replace(",", ""))
+                sold = "VENDIDO" in row
+                if not sold and (len(row) < 10 or (level, area) in OLIVA_NOT_IN_THE_PLANS):
+                    continue
+                price, payment, details = None, [], {}
+                if not sold:
+                    total, down, *monthly = (float(v.replace(",", "")) for v in (row[3], *row[5:]))
+                    if abs(area * per_m2 - total) > 1 or abs(total * 0.2 - down) > 1 or len(monthly) != len(OLIVA_PLANS):
+                        raise ValueError(f"Oliva, nivel {level}, {area} m²: los montos de la fila no cierran ({row})")
+                    price = int(total + 0.5)
+                    plans = {n: int(amount + 0.5) for n, amount in zip(OLIVA_PLANS, monthly, strict=True)}
+                    payment = [{"concepto": "entrega", "monto": int(down + 0.5), "cantidad": 1},
+                               {"concepto": "cuotas", "monto": plans[36], "cantidad": 36}]
+                    details = {f"{n} cuotas": amount for n, amount in plans.items() if n != 36}
+                on_floor = OLIVA_FEWER_UNITS.get((level, area), OLIVA_UNITS[area])
+                if on_floor > 1:
+                    details["unidades por piso"] = on_floor
+                size = f"{area:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+                units.append(unit(f"Piso {level} ({size} m²)", level, section, area, price,
+                                  "vendida" if sold else "disponible", payment=payment, details=details))
+    return units
+
+
+READERS = {"lapachos": lapachos, "tower47": tower47, "boqueron": boqueron, "modena": modena, "verona": verona,
+           "oliva": oliva}
 
 
 if __name__ == "__main__":
