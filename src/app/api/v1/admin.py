@@ -153,7 +153,7 @@ def apply_fields(prop: Property, data: PropertyIn) -> None:
 
 
 def full(prop: Property, photos: list[PropertyMedia], buyer: Lead | None) -> dict:
-    data = summary(prop, photos[0].url if photos else None, buyer)
+    data = summary(prop, next((m.url for m in photo_sets.own_photos(photos)), None), buyer)
     data.update({
         "property_type": prop.property_type, "description": prop.description, "bedrooms": prop.bedrooms, "bathrooms": prop.bathrooms,
         "built_area_m2": prop.built_area_m2, "land_area_m2": prop.land_area_m2, "amenities": prop.amenities,
@@ -187,7 +187,8 @@ async def list_properties(status: str | None = None, q: str | None = None, tenan
                                                                                Project.name.ilike(pattern)))))
     rows = list(await session.execute(stmt.order_by(Property.updated_at.desc())))
     photos = await photo_sets.listing_photos(session, [p.id for p, _ in rows], hidden=True)
-    return [summary(prop, next((m.url for m in photos.get(prop.id, []) if not m.hidden), None), buyer,
+    shown = {pid: photo_sets.own_photos([m for m in of_it if not m.hidden]) for pid, of_it in photos.items()}
+    return [summary(prop, next((m.url for m in shown.get(prop.id, [])), None), buyer,
                     photo_sets.reviewed(reviewed_at(prop), photos[prop.id]) if photos.get(prop.id) else None)
             for prop, buyer in rows]
 

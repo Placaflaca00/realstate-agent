@@ -6,28 +6,33 @@ code and the AI drafted, services/project_draft.py), when the advisor accepts th
 A spec ("Spec format" in OficialData/proyectos.json): name, developer, description, payment_plan, conditions, extras,
 construction, agent_notes, price_list {name, valid_until}, location {city, neighborhood, address, show_exact_address,
 reference, latitude, longitude, source}, amenities, shared_photos, typologies [{list, name, title, property_type,
-bedrooms, bathrooms, amenities, description, photos}]; a drafted one also stage, delivery and operation.
+bedrooms, bathrooms, amenities, description, photos}]; a drafted one also stage, delivery and operation. A photo is
+its file's name, or {file, crop, what}: the part of the page to keep, and what it shows ("Piscina: con jacuzzi, en la
+azotea"), which gives its sets as the vision model's text would, without calling it.
 
 Loaded again (a new price list), units are matched by their code: a changed price is kept as that unit's price
 history, a unit missing from the new list is marked sold, and each listing's "desde" price, area and status follow its
 units (services/units.py). Texts, location and photos are only written when a typology is created, so what agents
-changed in the panel stays. The spec's shared photos are the building's: kept once, on the project, and shown by every
+changed in the panel stays (place_photos puts the photos as the spec says, when asked). The spec's shared photos are the building's: kept once, on the project, and shown by every
 typology after its own (services/photo_sets.py)."""
 import io
 import json
+from collections import defaultdict
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Agent, Project, Property, PropertyMedia, PropertyStatusHistory, PropertyUnit, Tenant
-from .photos import save_uploaded_photo
+from .photo_sets import seed_sets
+from .photos import fingerprint, save_uploaded_photo, upload_image
 from .public_location import refresh_public_location
 from .units import for_sale, money, refresh_listing, set_price
 
 ACTOR = "importador"
+SPEC_TEXT = "ficha"  # who wrote what a photo shows: the spec, not a vision model
 UNIT_FIELDS = ("floor", "area_m2", "terrace_m2", "total_m2", "orientation", "payment", "details")
 
 
@@ -35,7 +40,7 @@ def photo_bytes(folder: Path, entry: str | dict) -> tuple[str, bytes]:
     """A photo of the brochure, cropped when the spec says so (pages with text around a render)."""
     name = entry if isinstance(entry, str) else entry["file"]
     path = folder / name
-    if isinstance(entry, str):
+    if isinstance(entry, str) or "crop" not in entry:
         return name, path.read_bytes()
     with Image.open(path) as image:
         buffer = io.BytesIO()
@@ -102,7 +107,7 @@ async def add_photos(session, owner: Property | Project, folder: Path, entries: 
     """A listing's or a building's photos, the first one as cover. A dry run only checks that each one can be read."""
     building = isinstance(owner, Project)
     code = building_code(owner) if building else owner.reference_code
-    entries = [json.loads(key) for key in dict.fromkeys(json.dumps(e, sort_keys=True) for e in entries)]  # each once
+    entries = each_once(entries)
     for order, entry in enumerate(entries, start=1):
         name, data = photo_bytes(folder, entry)
         if dry_run:
@@ -112,12 +117,94 @@ async def add_photos(session, owner: Property | Project, folder: Path, entries: 
             raise ValueError(f"{code}: no se pudo leer la foto {name}")
         path, phash = saved
         written.append(path)
-        session.add(PropertyMedia(property_id=None if building else owner.id, project_id=owner.id if building else None,
-                                  kind="photo", url=f"/photos/{path.name}", object_key=f"local/{path.name}",
-                                  mime_type="image/jpeg", size_bytes=path.stat().st_size,
-                                  alt_text=owner.name if building else owner.title, sort_order=order,
-                                  is_cover=order == 1, phash=phash))
+        media = PropertyMedia(property_id=None if building else owner.id, project_id=owner.id if building else None,
+                              kind="photo", url=f"/photos/{path.name}", object_key=f"local/{path.name}",
+                              mime_type="image/jpeg", size_bytes=path.stat().st_size,
+                              alt_text=owner.name if building else owner.title, sort_order=order,
+                              is_cover=order == 1, phash=phash)
+        describe(media, entry)
+        session.add(media)
     return len(entries)
+
+
+def each_once(entries: list) -> list:
+    return [json.loads(key) for key in dict.fromkeys(json.dumps(e, sort_keys=True) for e in entries)]
+
+
+def describe(media: PropertyMedia, entry: str | dict) -> None:
+    """What the spec says the photo shows, and the sets it goes in. Without it, the vision model writes it later."""
+    if isinstance(entry, dict) and entry.get("what"):
+        media.description, media.description_model = entry["what"], SPEC_TEXT
+        media.tags = seed_sets(entry["what"])
+
+
+async def place_photos(session: AsyncSession, project: Project, listings: list[Property], spec: dict, folder: Path,
+                       written: list[Path], gone: list[str], dry_run: bool) -> str:
+    """Puts a loaded project's photos as its spec says: which are the building's and which each typology's, their order,
+    the cover and what each one shows. A photo already loaded is recognized by its fingerprint and kept (its file, its
+    star, hidden or not); one that is missing is added; the copies left over are deleted (`gone`: their urls). Photos the
+    spec does not have (an agent uploaded them) stay, after the spec's. Returns a report line."""
+    by_name = {prop.typology: prop for prop in listings}
+    sections = [(project, each_once(spec.get("shared_photos", [])))]
+    sections += [(by_name[typology["name"]], each_once(typology.get("photos", []))) for typology in spec["typologies"]]
+    rows = list(await session.scalars(select(PropertyMedia).where(
+        or_(PropertyMedia.project_id == project.id, PropertyMedia.property_id.in_([p.id for p in listings])),
+        PropertyMedia.kind == "photo").order_by(PropertyMedia.sort_order, PropertyMedia.id)))
+    loaded: dict[str | None, list[PropertyMedia]] = defaultdict(list)
+    for media in rows:
+        loaded[media.phash].append(media)
+
+    wanted = []  # (owner, its photos: the entry, its fingerprint and the loaded photo it is)
+    for owner, entries in sections:
+        photos = []
+        for entry in entries:
+            name, data = photo_bytes(folder, entry)
+            image = upload_image(data)
+            if image is None:
+                raise ValueError(f"{spec['name']}: no se pudo leer la foto {name}")
+            photos.append([entry, fingerprint(image), None])
+        wanted.append((owner, photos))
+    for same_owner in (True, False):  # first the ones already in their place, then the ones that have to move
+        for owner, photos in wanted:
+            for photo in (photo for photo in photos if photo[2] is None):
+                copies = loaded[photo[1]]
+                photo[2] = next((m for m in copies if not same_owner or owner.id in (m.project_id, m.property_id)), None)
+                if photo[2] is not None:
+                    copies.remove(photo[2])
+
+    added = moved = 0
+    placed: dict = {}
+    for owner, photos in wanted:
+        building = isinstance(owner, Project)
+        for order, (entry, _, media) in enumerate(photos, start=1):
+            if media is None:
+                added += 1
+                await add_photos(session, owner, folder, [entry], written, dry_run)
+                if dry_run:
+                    continue
+                await session.flush()
+                media = await session.scalar(select(PropertyMedia).where(
+                    PropertyMedia.url == f"/photos/{written[-1].name}"))
+            elif owner.id not in (media.project_id, media.property_id):
+                moved += 1
+                media.featured = False  # it was one of the main ones of another section
+            media.project_id, media.property_id = (owner.id, None) if building else (None, owner.id)
+            media.alt_text = owner.name if building else owner.title
+            media.sort_order, media.is_cover = order, order == 1
+            describe(media, entry)
+        placed[owner.id] = len(photos)
+    known = {phash for _, photos in wanted for _, phash, _ in photos}
+    copies = [media for phash in known for media in loaded[phash]]
+    for media in copies:
+        gone.append(media.url)
+        await session.delete(media)
+    for media in (m for phash, left in loaded.items() if phash not in known for m in left):
+        owner_id = media.project_id or media.property_id
+        placed[owner_id] = placed.get(owner_id, 0) + 1
+        media.sort_order, media.is_cover = placed[owner_id], placed[owner_id] == 1
+    await session.flush()
+    return (f"  fotos: {len(rows)} cargadas, {moved} cambian de lugar, {added} nuevas, {len(copies)} copias de más "
+            "borradas")
 
 
 def building_code(project: Project) -> str:
@@ -127,9 +214,10 @@ def building_code(project: Project) -> str:
 
 async def load(session: AsyncSession, tenant: Tenant, spec: dict, units: list[dict], photos: Path, *, publish: bool,
                texts: bool = False, dry_run: bool = False, written: list[Path] | None = None,
-               actor: str = ACTOR) -> tuple[Project, list[Property], list[str]]:
+               actor: str = ACTOR, place: bool = False, gone: list[str] | None = None) -> tuple[Project, list[Property], list[str]]:
     """Loads (or updates) one project. `photos`: the folder of its photo files; `written`: photo files saved so far,
-    for the caller to remove if it does not commit. Returns the project, its listings and a report line each."""
+    for the caller to remove if it does not commit. `place`: puts its photos as the spec says too (`gone`: the urls of
+    the copies deleted, whose files the caller removes once committed). Returns the project, its listings and a report line each."""
     from ..api.v1.admin import next_code  # the panel's codes (PROP-001…); imported here, the panel imports this module
 
     written = written if written is not None else []
@@ -182,4 +270,7 @@ async def load(session: AsyncSession, tenant: Tenant, spec: dict, units: list[di
                       f"{price}, {prop.status}{' (nueva)' if new else ''}"
                       f"{f', {count} fotos' if count else ''}"
                       + "".join(f", {n} {label.replace('_', ' ')}" for label, n in counts.items() if n and not new))
+    if place and not created:
+        report.append(await place_photos(session, project, listings, spec, photos, written,
+                                         gone if gone is not None else [], dry_run))
     return project, listings, report

@@ -226,9 +226,9 @@ def local_file(url: str) -> Path | None:
 UPLOAD_MAX_SIDE_PX = 2000
 
 
-def save_uploaded_photo(code: str, data: bytes, photos_dir: Path | None = None) -> tuple[Path, str] | None:
-    """Store a photo uploaded in the panel as <CODE>-<random>.jpg. Re-encoding drops EXIF, including GPS tags
-    that would reveal the exact address. Returns (file, fingerprint), or None when it is not a readable image."""
+def upload_image(data: bytes) -> Image.Image | None:
+    """An uploaded photo as it is stored: turned as it was taken and at most UPLOAD_MAX_SIDE_PX. None when it is not a
+    readable image."""
     if not data or len(data) > MAX_UPLOAD_BYTES:
         return None
     try:
@@ -238,6 +238,15 @@ def save_uploaded_photo(code: str, data: bytes, photos_dir: Path | None = None) 
         return None
     image = ImageOps.exif_transpose(image).convert("RGB")  # phone photos keep their rotation in EXIF
     image.thumbnail((UPLOAD_MAX_SIDE_PX, UPLOAD_MAX_SIDE_PX))
+    return image
+
+
+def save_uploaded_photo(code: str, data: bytes, photos_dir: Path | None = None) -> tuple[Path, str] | None:
+    """Store a photo uploaded in the panel as <CODE>-<random>.jpg. Re-encoding drops EXIF, including GPS tags
+    that would reveal the exact address. Returns (file, fingerprint), or None when it is not a readable image."""
+    image = upload_image(data)
+    if image is None:
+        return None
     path = (photos_dir or PHOTOS_DIR) / f"{code.upper()}-{secrets.token_hex(4)}.jpg"
     image.save(path, "JPEG", quality=85, optimize=True)
     return path, fingerprint(image)

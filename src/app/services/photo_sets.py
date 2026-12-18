@@ -96,6 +96,13 @@ def listing_order(own: list[PropertyMedia], building: list[PropertyMedia]) -> li
     return building[:1] + in_order(own) + building[1:]
 
 
+def own_photos(photos: list[PropertyMedia]) -> list[PropertyMedia]:
+    """Of the photos a listing shows, only its own: its rooms and its plan. Where the typologies of a building are seen
+    side by side (the web catalog, the panel's lists) its facade would make them all look the same. One without photos
+    of its own shows its building's."""
+    return [m for m in photos if m.property_id is not None] or photos
+
+
 async def listing_photos(session: AsyncSession, property_ids: list[UUID], *, hidden: bool = False,
                          described: bool = False) -> dict[UUID, list[PropertyMedia]]:
     """Each listing's photos in order, its building's included. `hidden`: the hidden ones too (the panel)."""

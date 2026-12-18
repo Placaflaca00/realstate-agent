@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.models import Project, Property, PropertyMedia, Tenant
-from app.services.photo_sets import listing_photos
+from app.services.photo_sets import listing_photos, own_photos
 from app.services.photos import local_file
 from app.services.units import area, for_sale, units_of
 
@@ -123,17 +123,16 @@ async def collect(session: AsyncSession, tenant: Tenant, out: Path) -> dict:
         shared = {key for key, count in seen.items() if count == len(props)}
         building = set.intersection(*(set(p.amenities or []) for p in props)) if props else set()
         gallery, hero = [], None
-        for prop in props:
-            for item in media[prop.id]:
-                picture = exporter.export(item)
-                if picture and picture not in gallery:
-                    gallery.append(picture)
-                    if hero is None and item.phash in shared:
-                        hero = picture
+        for item in sorted((m for prop in props for m in media[prop.id]), key=lambda m: m.project_id is None):
+            picture = exporter.export(item)  # the building's photos first, then each typology's
+            if picture and picture not in gallery:
+                gallery.append(picture)
+                if hero is None and item.phash in shared:
+                    hero = picture
         gallery.sort(key=lambda pic: pic is not hero)
         typologies = []
         for prop in sorted(props, key=lambda p: (p.bedrooms if p.bedrooms is not None else 99, p.built_area_m2 or 0)):
-            own = [exporter.export(m) for m in media[prop.id]]
+            own = [exporter.export(m) for m in own_photos(media[prop.id])]
             typologies.append(listing_json(prop, [pic for pic in own if pic], building))
         first = props[0]
         result.append({

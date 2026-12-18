@@ -204,7 +204,51 @@ def modena(xlsx: Path) -> list[dict]:
     return units
 
 
-READERS = {"lapachos": lapachos, "tower47": tower47, "boqueron": boqueron, "modena": modena}
+# ---------- Verona (AZUR Estate): one table per floor, sold and reserved rows covered by the word ----------
+
+VERONA_HEADER = ("TIPOLOGIA", "Unidad", "Precio", "cochera", "COCHERA")
+VERONA_FLOOR_ROWS = 8  # eight apartments per floor, 01 to 08
+
+
+def verona(pdf: Path) -> list[dict]:
+    """Columns: typology (A-D), unit, own m², total m², price, price per m², price with parking, parking price, parking
+    space. A sold or reserved row has the word instead of the numbers. The list's own arithmetic is checked: own m² by
+    its price per m² is the price, and the price with parking adds the parking space (two units have none left)."""
+    import pymupdf
+
+    units = []
+    with pymupdf.open(pdf) as doc:
+        for page in doc:
+            words = page.get_text("words")
+            if not set(VERONA_HEADER) <= {w[4] for w in words}:
+                raise ValueError("La planilla de Verona cambió de columnas: revisá el lector")
+            for code in (w for w in words if re.fullmatch(r"\d{3,4}", w[4]) and 190 < w[0] < 215):
+                row = [w[4] for w in sorted(words) if abs((w[1] + w[3]) / 2 - (code[1] + code[3]) / 2) < 4 and w[0] > 160]
+                typology = next((text for text in row if text in "ABCD"), None)
+                status = next((STATUS_WORDS[text.lower()] for text in row if text.lower() in STATUS_WORDS), "disponible")
+                space = next((text for text in row if re.fullmatch(r"(N\d|PB|SS)-\d+", text)), None)
+                amounts = [number(text) for text in row if re.fullmatch(r"[\d.]+,\d{2}", text)]
+                area = total = price = None
+                if status == "disponible":
+                    if len(amounts) not in (5, 6):
+                        raise ValueError(f"Verona {code[4]}: está libre y no reconozco la fila ({row})")
+                    area, total, price, per_m2, with_parking, *parking = amounts
+                    if abs(area * per_m2 - price) > 1 or abs(price + sum(parking) - with_parking) > 1:
+                        raise ValueError(f"Verona {code[4]}: los montos de la fila no cierran ({row})")
+                    price = int(price + 0.5)  # "86.586,50" is 86.587, as their brochure rounds it
+                elif amounts:
+                    raise ValueError(f"Verona {code[4]}: figura {status} y trae montos ({row})")
+                if typology is None:
+                    raise ValueError(f"Verona {code[4]}: no tiene tipología ({row})")
+                units.append(unit(code[4], int(code[4][:-2]), typology, area, price, status, total=total,
+                                  details={"cochera asignada": space} if space else {}))
+    for floor in {u["floor"] for u in units}:
+        if sum(u["floor"] == floor for u in units) != VERONA_FLOOR_ROWS:
+            raise ValueError(f"Verona, piso {floor}: esperaba {VERONA_FLOOR_ROWS} departamentos")
+    return units
+
+
+READERS = {"lapachos": lapachos, "tower47": tower47, "boqueron": boqueron, "modena": modena, "verona": verona}
 
 
 if __name__ == "__main__":

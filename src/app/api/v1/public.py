@@ -1,4 +1,5 @@
-"""Public listing API for the website. Never returns exact coordinates; the address only when the agency allows it."""
+"""Public listing API for the website. Never returns a price (the bot and the agents give them) nor exact coordinates;
+the address only when the agency allows it."""
 from typing import Literal
 from urllib.parse import quote
 
@@ -21,7 +22,7 @@ def listing(prop: Property, media: list[str]) -> dict:
     data = {
         "code": prop.reference_code, "title": prop.title, "operation": prop.operation, "type": prop.property_type,
         "stage": prop.stage, "delivery_date": prop.delivery_date.isoformat() if prop.delivery_date else None,
-        "price": prop.price, "currency": prop.currency, "bedrooms": prop.bedrooms, "bathrooms": prop.bathrooms,
+        "bedrooms": prop.bedrooms, "bathrooms": prop.bathrooms,
         "built_area_m2": prop.built_area_m2, "land_area_m2": prop.land_area_m2, "city": prop.city,
         "neighborhood": prop.neighborhood, "location_reference": prop.location_reference, "amenities": prop.amenities,
         "photos": media, "telegram_url": telegram_link(prop.reference_code),

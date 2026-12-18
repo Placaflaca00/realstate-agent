@@ -48,6 +48,7 @@ async def test_public_listings_never_expose_the_exact_location(client, session, 
 
     assert [item["code"] for item in listings] == ["DEMO-001"]
     raw = json.dumps([listings, detail])
+    assert not any("price" in item or "currency" in item for item in (*listings, detail))  # prices are never public
     assert "-25.3105" not in raw and "-57.293," not in raw and "Calle Secreta" not in raw
     approx = detail["approximate_location"]
     assert haversine_m(-25.3105, -57.2930, approx["latitude"], approx["longitude"]) <= approx["radius_m"]

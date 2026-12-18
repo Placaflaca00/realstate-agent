@@ -244,7 +244,10 @@ function openEditor(property, preset = {}) {
     form.elements.stage.value = "en_pozo";  // projects sold by units are sold before they are built
     form.elements.property_type.value = "departamento";
   }
-  form.elements.project_id.value = (property ? property.project_id : preset.project_id) || "";
+  const select = form.elements.project_id, projectId = (property ? property.project_id : preset.project_id) || "";
+  // Opened before the projects list arrives: without its own project in it, saving would take it out of the project.
+  if (projectId && ![...select.options].some((o) => o.value === projectId)) select.add(new Option(property?.project || "", projectId));
+  select.value = projectId;
   $("listing-matches").hidden = !property;
   if (property) run(() => renderListingMatches(property.id));
   renderUnits();

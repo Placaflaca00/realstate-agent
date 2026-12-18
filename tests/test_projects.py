@@ -1,6 +1,7 @@
 """Projects sold by units (official listings, 28/10/2026): a typology's price, area and status follow its units; a
 unit's own price change is a price drop and its "desde" moving is not; what the bot says about units and the
 project; the panel's projects and units; and the importer that loads the developers' price lists."""
+import random
 import sys
 from argparse import Namespace
 from datetime import date
@@ -210,8 +211,9 @@ async def test_agents_create_a_project_and_its_typology_and_sell_unit_by_unit(cl
 
 def brochure(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
-    for name, color in (("tower.png", (30, 60, 200)), ("studio.jpg", (200, 180, 150)), ("page.png", (240, 240, 240))):
-        Image.new("RGB", (900, 600), color).save(folder / name)
+    for seed, name in enumerate(("tower.png", "studio.jpg", "page.png")):
+        noise = Image.frombytes("L", (9, 6), random.Random(seed).randbytes(54))  # each with a fingerprint of its own
+        noise.resize((900, 600)).convert("RGB").save(folder / name)
 
 
 def spec_for(tmp_path: Path) -> dict:
@@ -243,11 +245,15 @@ def listed(code, typology, price, status="disponible", area=28.0) -> dict:
             "payment": PLAN if status == "disponible" else [], "details": {}}
 
 
-async def run_import(session, tenant, tmp_path, monkeypatch, units, **flags) -> list[str]:
+async def run_import(session, tenant, tmp_path, monkeypatch, units, spec=None, **flags) -> list[str]:
     monkeypatch.setattr(import_project, "READERS", {"test": lambda path: units})
-    args = Namespace(**({"publish": False, "texts": False, "dry_run": False} | flags))
-    report = await import_project.load_project(session, tenant, spec_for(tmp_path), tmp_path, args, [])
-    await session.commit()
+    args = Namespace(**({"publish": False, "texts": False, "dry_run": False, "photos": False} | flags))
+    report = await import_project.load_project(session, tenant, spec or spec_for(tmp_path), tmp_path, args, [], [])
+    if args.dry_run:
+        await session.rollback()
+        await session.refresh(tenant)
+    else:
+        await session.commit()
     return report
 
 
@@ -290,6 +296,45 @@ async def test_the_importer_loads_each_typology_with_its_units_and_photos_and_wa
     assert [u.code for u in one.units] == ["12H", "14H"]
 
 
+async def test_the_photos_are_put_as_the_spec_says_without_loading_any_twice(session, tenant, tmp_path, monkeypatch):
+    units = [listed("12A", "Monoambiente", 53_043), listed("12H", "1 Dormitorio", 80_993, area=41.5)]
+    await run_import(session, tenant, tmp_path, monkeypatch, units)
+    props = {p.typology: p for p in await session.scalars(select(Property))}
+    studio, one = props["Monoambiente"], props["1 dormitorio"]
+    tower = await session.scalar(select(PropertyMedia).where(PropertyMedia.project_id == studio.project_id))
+    plan = await session.scalar(select(PropertyMedia).where(PropertyMedia.property_id == studio.id,
+                                                            PropertyMedia.sort_order == 2))
+    project_id, studio_id, one_id, plan_id = studio.project_id, studio.id, one.id, plan.id
+    look, url = tower.phash, tower.url
+    # As an old load left them: the tower copied into each typology, and one photo an agent uploaded.
+    tower.project_id, tower.property_id = None, studio.id
+    session.add_all([PropertyMedia(property_id=one.id, url=url, phash=look, is_cover=True),
+                     PropertyMedia(property_id=one.id, url="/photos/agent.jpg", phash="00ff00ff00ff00ff", sort_order=9)])
+    plan.hidden = True
+    await session.commit()
+
+    spec = spec_for(tmp_path)
+    spec["shared_photos"] = [{"file": "tower.png", "what": "Fachada: la torre de día."}]
+    page = {"file": "page.png", "crop": [0, 0, 900, 400], "what": "Plano: el monoambiente."}
+    spec["typologies"][0]["photos"] = [page, "studio.jpg"]
+    spec["typologies"][1]["photos"] = []
+    dry = await run_import(session, tenant, tmp_path, monkeypatch, units, spec, photos=True, dry_run=True)
+    report = await run_import(session, tenant, tmp_path, monkeypatch, units, spec, photos=True)
+    assert report[-1] == "  fotos: 5 cargadas, 1 cambian de lugar, 0 nuevas, 1 copias de más borradas" == dry[-1]
+
+    [building] = await session.scalars(select(PropertyMedia).where(PropertyMedia.project_id == project_id))
+    assert (building.phash, building.url, building.is_cover, building.tags) == (look, url, True, ["fachada"])
+    own = list(await session.scalars(select(PropertyMedia).where(PropertyMedia.property_id == studio_id)
+                                     .order_by(PropertyMedia.sort_order)))
+    assert [(m.id == plan_id, m.is_cover, m.tags, m.hidden) for m in own] == [
+        (True, True, ["plano"], True), (False, False, [], False)]  # the agent had hidden it: it stays hidden
+    [agents] = await session.scalars(select(PropertyMedia).where(PropertyMedia.property_id == one_id))
+    assert agents.url == "/photos/agent.jpg" and agents.is_cover
+
+    again = await run_import(session, tenant, tmp_path, monkeypatch, units, spec, photos=True)
+    assert again[-1] == "  fotos: 4 cargadas, 0 cambian de lugar, 0 nuevas, 0 copias de más borradas"
+
+
 async def test_the_importer_refuses_a_list_with_a_typology_it_does_not_know(session, tenant, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="no conoce"):
         await run_import(session, tenant, tmp_path, monkeypatch, [listed("12A", "Penthouse", 300_000)])
@@ -320,6 +365,27 @@ async def test_the_public_catalog_groups_typologies_by_building_and_never_shows_
     assert studio["size"] == "28 a 31,5 m²" and studio["telegram"].endswith("?start=web-PROP-001")
     assert "aparte" not in text and "53043" not in text and "USD" not in text and "cuotas" not in text
     assert "price" not in text and "Preventa octubre" not in text  # no prices, no price lists
+
+
+async def test_each_typology_of_a_building_is_seen_by_its_own_photos(client, session, tenant, tmp_path, monkeypatch):
+    import build_catalog
+
+    await run_import(session, tenant, tmp_path, monkeypatch, [
+        listed("12A", "Monoambiente", 53_043), listed("12H", "1 Dormitorio", 80_993, area=41.5)], publish=True)
+    media = {m.id: m for m in await session.scalars(select(PropertyMedia))}
+    [tower] = [m for m in media.values() if m.project_id]
+    studio = [m for m in sorted(media.values(), key=lambda m: m.sort_order) if m.property_id]
+    monkeypatch.setattr(build_catalog.Photos, "export", lambda self, item: {"src": item.url})
+
+    data = await build_catalog.collect(session, tenant, tmp_path / "web")
+    [building] = data["projects"]
+    shown = {t["name"]: [p["src"] for p in t["photos"]] for t in building["typologies"]}
+    assert shown == {"Monoambiente": [m.url for m in studio], "1 dormitorio": [tower.url]}  # none of its own: the tower
+    assert building["hero"]["src"] == tower.url
+    assert [p["src"] for p in building["gallery"]] == [tower.url, *(m.url for m in studio)]  # the building's first
+
+    panel = {p["typology"]: p["cover"] for p in (await client.get("/api/v1/admin/properties", headers=KEY)).json()}
+    assert panel == {"Monoambiente": studio[0].url, "1 dormitorio": tower.url}
 
 
 def test_the_readers_exam_fails_on_any_unit_that_differs():
@@ -364,3 +430,36 @@ def test_an_excel_inventory_is_read_row_by_row_and_parking_stays_out(tmp_path):
     book.save(tmp_path / "inventario.xlsx")
     with pytest.raises(ValueError, match="columnas"):
         price_lists.modena(tmp_path / "inventario.xlsx")
+
+
+def test_a_list_with_sold_rows_covered_by_a_word_is_read_and_its_arithmetic_checked(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    import price_lists
+
+    columns = (169, 200, 235, 278, 309, 348, 381, 422, 463)
+    free = ["70,00", "110,00", "126.000,00", "1.800,00", "141.000,00", "15.000,00"]
+    rows = [["A", "401", *free, "N3-01"], ["D", "402", "VENDIDO", "N3-02"], ["C", "403", "RESERVADO", "N3-03"],
+            ["C", "404", "41,00", "66,00", "74.927,50", "1.827,50", "74.927,50"],  # no parking space left for it
+            *([["B", f"40{n}", "VENDIDO", f"SS-{n}"] for n in range(5, 9)])]
+
+    def save(rows):
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((169, 80), " ".join(price_lists.VERONA_HEADER), fontsize=6)
+        for i, row in enumerate(rows):
+            at = columns if len(row) != 4 else (169, 200, 324, 463)
+            for x, text in zip(at, row, strict=False):
+                page.insert_text((x, 100 + i * 9.5), text, fontsize=7)
+        doc.save(tmp_path / "planilla.pdf")
+        return tmp_path / "planilla.pdf"
+
+    units = price_lists.verona(save(rows))
+    assert [(u["code"], u["floor"], u["typology"], u["area_m2"], u["total_m2"], u["price"], u["status"]) for u in units[:4]] == [
+        ("401", 4, "A", 70.0, 110.0, 126000, "disponible"), ("402", 4, "D", None, None, None, "vendida"),
+        ("403", 4, "C", None, None, None, "reservada"), ("404", 4, "C", 41.0, 66.0, 74928, "disponible")]
+    assert units[0]["details"] == {"cochera asignada": "N3-01"} and units[3]["details"] == {}
+
+    with pytest.raises(ValueError, match="no cierran"):
+        price_lists.verona(save([["A", "401", "70,00", "110,00", "162.000,00", *free[3:], "N3-01"], *rows[1:]]))
+    with pytest.raises(ValueError, match="piso 4"):
+        price_lists.verona(save(rows[:-1]))

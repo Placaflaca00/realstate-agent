@@ -5,6 +5,7 @@ typology, each with its table of units, grouped under its project.
     PYTHONPATH=src uv run --extra import python scripts/import_project.py OficialData/proyectos.json
     ... --publish   new typologies go out at once (otherwise they wait as "borrador" until an agent publishes them)
     ... --texts     writes the spec's texts, location and amenities again over the agents' edits
+    ... --photos    puts the photos as the spec says (whose each one is, order, cover, sets) without loading any twice
 
 Run it again with each new price list (point the spec's "files" to the new PDF): units are matched by their code, a
 changed price is kept as that unit's price history, a unit missing from the new list is marked sold, and each
@@ -24,7 +25,8 @@ from price_lists import READERS
 
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.models import Tenant
+from app.models import PropertyMedia, Tenant
+from app.services.photos import local_file
 from app.services.project_import import load
 
 
@@ -37,9 +39,11 @@ def read_units(spec: dict, root: Path) -> list[dict]:
     return units
 
 
-async def load_project(session, tenant: Tenant, spec: dict, root: Path, args, written: list[Path]) -> list[str]:
+async def load_project(session, tenant: Tenant, spec: dict, root: Path, args, written: list[Path],
+                       gone: list[str]) -> list[str]:
     _, _, report = await load(session, tenant, spec, read_units(spec, root), root / spec["photos_dir"],
-                              publish=args.publish, texts=args.texts, dry_run=args.dry_run, written=written)
+                              publish=args.publish, texts=args.texts, dry_run=args.dry_run, written=written,
+                              place=args.photos, gone=gone)
     return report
 
 
@@ -49,6 +53,7 @@ async def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="reads and shows everything, saves nothing")
     parser.add_argument("--publish", action="store_true", help="new typologies are published at once")
     parser.add_argument("--texts", action="store_true", help="writes the spec's texts over the agents' edits")
+    parser.add_argument("--photos", action="store_true", help="puts the loaded photos as the spec says")
     parser.add_argument("--only", help="loads only the project with this name")
     args = parser.parse_args()
     specs = json.loads(args.spec.read_text(encoding="utf-8"))["projects"]
@@ -59,9 +64,10 @@ async def main() -> None:
         if tenant is None:
             raise SystemExit(f"No existe la inmobiliaria '{settings.default_tenant_slug}'")
         written: list[Path] = []  # photo files saved so far: removed again if nothing is saved
+        gone: list[str] = []  # photos deleted: their files go once it is saved, when no other photo uses them
         try:
             for spec in specs:
-                for line in await load_project(session, tenant, spec, args.spec.parent, args, written):
+                for line in await load_project(session, tenant, spec, args.spec.parent, args, written, gone):
                     print(line)
             if args.dry_run:
                 await session.rollback()
@@ -69,6 +75,10 @@ async def main() -> None:
             else:
                 await session.commit()
                 print("Guardado.")
+                used = set(await session.scalars(select(PropertyMedia.url).where(PropertyMedia.url.in_(gone))))
+                for url in set(gone) - used:
+                    if path := local_file(url):
+                        path.unlink(missing_ok=True)
         except BaseException:
             await session.rollback()
             for path in written:

@@ -15,10 +15,7 @@ const PIN = `<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const thousands = (n) => Math.round(n).toLocaleString("es-PY");
 
-function formatPrice(item) {
-  const amount = item.currency === "PYG" ? `Gs. ${thousands(item.price)}` : `USD ${thousands(item.price)}`;
-  return item.operation === "venta" ? amount : `${amount} / mes`;
-}
+const ASK_PRICE = "Consultar precio"; // the public API never sends prices: the bot gives them
 
 function formatArea(m2) {
   return m2 >= 10000 ? `${(m2 / 10000).toLocaleString("es-PY", { maximumFractionDigits: 1 })} ha` : `${thousands(m2)} m²`;
@@ -78,7 +75,7 @@ function render() {
         <span class="badge">${escapeHtml(TYPE_LABELS[item.type] || item.type)} · ${escapeHtml(pozo(item) ? "En pozo" : OPERATION_LABELS[item.operation])}</span>
       </div>
       <div class="card-body">
-        <div class="price">${escapeHtml(formatPrice(item))}</div>
+        <div class="price">${ASK_PRICE}</div>
         <h3 class="title" data-open="${escapeHtml(item.code)}">${escapeHtml(item.title)}</h3>
         <div class="reference">${PIN}${escapeHtml(item.location_reference || [item.neighborhood, item.city].filter(Boolean).join(", "))}</div>
         <div class="specs">${specs(item).map((s) => `<span>${escapeHtml(s)}</span>`).join("")}</div>
@@ -108,7 +105,7 @@ function drawMap(items) {
     // The area circle is true to scale (invisible when zoomed out); the dot keeps a fixed size so it is always clickable.
     const area = L.circle([loc.latitude, loc.longitude], { radius: loc.radius_m, color: "#0f4c5c", weight: 1, fillOpacity: 0.2 });
     const dot = L.circleMarker([loc.latitude, loc.longitude], { radius: 8, color: "#fff", weight: 2, fillColor: "#0f4c5c", fillOpacity: 1 })
-      .bindTooltip(`${item.title} · ${formatPrice(item)}`);
+      .bindTooltip(item.title);
     const group = L.featureGroup([area, dot]).addTo(map);
     group.on("click", () => openDetail(item.code));
     group.on("mouseover", () => document.getElementById(`card-${item.code}`)?.classList.add("highlight"));
@@ -130,7 +127,7 @@ async function openDetail(code) {
       ${photos.length > 1 ? `<div class="side">${photos.slice(1, 3).map((p) => `<img src="${escapeHtml(p)}" alt="">`).join("")}</div>` : ""}
     </div>
     <div class="detail-content">
-      <div class="price">${escapeHtml(formatPrice(item))}</div>
+      <div class="price">${ASK_PRICE}</div>
       <h2>${escapeHtml(item.title)}</h2>
       <div class="reference">${PIN}${escapeHtml(item.location_reference || item.city)}</div>
       <div class="specs">${specs(item).map((s) => `<span>${escapeHtml(s)}</span>`).join("")}</div>
