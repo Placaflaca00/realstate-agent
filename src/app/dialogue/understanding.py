@@ -7,7 +7,7 @@ from pathlib import Path
 from ..ai.providers import LLMProvider
 from ..ai.schemas import Understanding
 from ..services.property_search import fold
-from .facts import code_in_text
+from .facts import code_in_text, has_criteria
 
 logger = logging.getLogger(__name__)
 
@@ -36,18 +36,22 @@ THANKS_PT = re.compile(rf"^\W*{_THANKS_PT}([\s,.!]+{_THANKS_PT})*\W*$", re.IGNOR
 _YES_PT = r"(sim|pode ser|pode|beleza|blz|isso|com certeza|quero|por favor|fechado|combinado|t[aá] bom|ok|claro|👍)"
 YES_PT = re.compile(rf"^\W*{_YES_PT}([\s,.!]+{_YES_PT})*\W*$", re.IGNORECASE)
 NO_PT = re.compile(r"^\W*(n[aã]o|n[aã]o,? obrigad[oa]|agora n[aã]o|ainda n[aã]o|melhor n[aã]o)\W*$", re.IGNORECASE)
-# Asking for the catalog (the website) and nothing else: "quiero ver el catálogo", "mostrame la página", "¿tenés página
-# web?", "pasame el link", "quero ver o catálogo". Read on folded text (no accents). "El catálogo de Lapachos" is not.
+# Asking for the catalog (the website) and nothing else: "dame el catálogo", "quiero ver el catálogo", "pasame nomás el
+# link", "¿tenés página web?", "quero ver o catálogo". Read on folded text (no accents). "El catálogo de Lapachos" is not.
+_HELLO = (r"(hola|holis|buenas( tardes| noches)?|buen dia|buenos dias|oi|ola|bom dia|boa (tarde|noite))"
+          r"(\W+(que tal|como (estas|andas|va)|todo bien|tudo bem))?")
+_JUST = r"(nomas|solo|solamente|entonces|ya|de nuevo|denuevo|otra vez|de vuelta|so|de novo|novamente)"
 CATALOG = re.compile(
-    r"^\W*((hola|buenas|oi|ola)\W+)?"
-    r"((quiero|quisiera|queria|me gustaria|puedo|podes|podrias|quero|gostaria de|posso|pode)\s+"
-    r"(ver|tener|mirar|mandarme|pasarme|enviarme|me mandar|me passar)\s+"
-    r"|(mostrame|muestrame|pasame|mandame|enviame|me (pasas|mandas|envias|manda|passa|mostra|envia)|tenes|tienen|tienes|"
-    r"tem|voces tem|hay|donde (veo|esta|vejo|fica))\s+)?"
-    r"(el |la |un |una |tu |su |todo el |o |a |um |uma |seu |sua )?"
+    rf"^\W*({_HELLO}\W+)?({_JUST}\s+)?"
+    r"((quiero|quisiera|queria|me gustaria|puedo|podes|podrias|puedes|necesito|quero|queria|gostaria de|preciso|posso|pode)"
+    r"(\s+(ver|tener|mirar|recibir|darme|mandarme|pasarme|enviarme|mostrarme|compartirme|me (dar|mandar|passar|enviar|mostrar)))?"
+    r"|dame|mostrame|muestrame|pasame|mandame|enviame|compartime|pasa|manda|envia|ver|a ver"
+    r"|me (das|darias|pasas|mandas|envias|mostras|compartis|da|de|manda|mande|passa|passe|mostra|mostre|envia|envie)"
+    r"|tenes|tienen|tienes|tem|voces? tem|hay|donde (veo|esta|vejo|fica))?\s*"
+    rf"({_JUST}\s+)?(el |la |un |una |tu |su |todo el |o |a |um |uma |do |da |seu |sua )?"
     r"(catalogo|pagina( web)?|sitio( web)?|site|web|link|enlace)"
     r"( (completo|de (las |los |os )?(propiedades|imoveis)|web|con todo))?"
-    r"(\W+(por favor|porfa|pf|pls))?\W*$")
+    rf"(\W+({_JUST}|por favor|porfa|porfavor|pf|pls|gracias|obrigad[oa]))*\W*$")
 
 PORTUGUESE_ONLY = re.compile(r"\b(oi+|ol[aá]|bom dia|boa tarde|boa noite|tudo|obrigad[oa]|obg|valeu|tchau|sim|"
                              r"pode|beleza|blz|isso|quero|fechado|combinado|t[aá] bom|n[aã]o|agora|ainda|at[eé]|"
@@ -154,4 +158,8 @@ class Interpreter:
         understanding = await self.llm.structured(PROMPT, context, recent, Understanding)
         if code := code_in_text(text):
             understanding.codigo = code  # a code the client typed beats any guess
+        if (understanding.intent in {"buscar", "panorama"} and not has_criteria(understanding.filtros)
+                and re.search(r"\bcatalogo\b", fold(text))):
+            # They asked for the catalog in other words and said nothing to search by: they get it, not questions.
+            understanding = Understanding(intent="consulta", tema="sitio_web", idioma=understanding.idioma)
         return understanding

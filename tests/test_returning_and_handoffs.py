@@ -1,10 +1,12 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import select
 from test_conversation import ScriptedLLM, make_service, seed, talk
 
 from app.channels.telegram import parse_update
 from app.dialogue import replies
+from app.dialogue.understanding import shortcut
 from app.models import Agent, Handoff, Lead, Property
 from app.services import handoffs
 from app.services.conversation import ConversationService
@@ -255,3 +257,30 @@ async def test_long_or_silent_audio_gets_a_clear_answer():
     _, too_long = await transcribe_voices(voice_bot("x"), "7", [{"message_id": 1, "voice_file_id": "V", "voice_seconds": 600}])
     _, silent = await transcribe_voices(voice_bot(""), "7", [{"message_id": 1, "voice_file_id": "V", "voice_seconds": 3}])
     assert too_long == AUDIO_TOO_LONG.format(minutes=2) and silent == AUDIO_NOT_UNDERSTOOD
+
+
+@pytest.mark.parametrize("text", [
+    "Dame el catálogo", "Dame nomás el catálogo", "dame nomas tu catalogo porfa", "Quiero el catálogo", "me das el link?",
+    "Hola que tal, pasame el catálogo", "Buenas tardes! me pasás la página web?", "otra vez el catálogo", "Catálogo",
+    "¿Podés mandarme el catálogo completo, por favor?", "necesito ver el catálogo", "mandame de nuevo el link, gracias",
+    "quero o catálogo", "me manda o catálogo por favor", "preciso do catálogo", "você tem catálogo?"])
+def test_asking_for_the_catalog_is_read_by_code(text):
+    read = shortcut(text, None)
+    assert read and (read.intent, read.tema) == ("consulta", "sitio_web")
+
+
+@pytest.mark.parametrize("text", [
+    "el catálogo de Lapachos", "dame los precios", "dame fotos", "quiero ver casas", "dame la dirección", "necesito una casa",
+    "me das el precio del catálogo?", "hay departamentos?", "ver"])
+def test_other_requests_are_not_the_catalog(text):
+    assert shortcut(text, None) is None
+
+
+async def test_the_catalog_asked_in_other_words_is_sent_even_if_the_ai_reads_a_search(session, tenant, maps, redis):
+    await seed(session, tenant)
+    llm = ScriptedLLM({"intent": "buscar"}, {"intent": "buscar", "filtros": {"cities": ["San Bernardino"]}})
+    service = make_service(llm, maps, redis)
+    sent = await talk(service, session, tenant, "che, me gustaría que me compartas tu catálogo así miro tranquilo")
+    assert "https://catalogo.test/" in sent.text and sent.plan == "consulta"
+    searched = await talk(service, session, tenant, "del catálogo, mostrame lo que hay en San Bernardino")
+    assert searched.plan != "consulta"  # they said what to search by
